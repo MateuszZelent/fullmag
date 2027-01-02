@@ -1,11 +1,11 @@
 //! Single-source-of-truth tool registry, self-contained JSON Schema 2020-12
-//! definitions (`additionalProperties: false`), argument decoding/dispatch, and
-//! grant/version-bound byte-budgeted `tools/list` pagination.
+//! definitions (`additionalProperties: false`), and argument decoding/dispatch.
 
 use crate::limits::{
     MAX_CURSOR_HANDLE_CHARS, MAX_DIAGNOSTICS_SCAN, MAX_DOMAIN_ID_BYTES, MAX_PAGE_LIMIT,
     MAX_RESULT_REFS, MAX_RESULT_SCALARS, MAX_STAGE_IDS, OBSERVER_SCHEMA_VERSION,
 };
+pub use crate::pagination::ListCursorStore;
 use crate::transport::{ToolDescriptor, ToolServiceError};
 use crate::wire::validate_against_schema;
 use fullmag_application::agent_control::{
@@ -14,9 +14,7 @@ use fullmag_application::agent_control::{
 };
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 const JSON_SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 const DECIMAL_U64_PATTERN: &str = "^(0|[1-9][0-9]{0,19})$";
@@ -124,23 +122,27 @@ pub fn catalog_for(grant: &GrantView) -> Vec<ToolDescriptor> {
         .collect()
 }
 
+/// Convert a transport-level [`ToolDescriptor`] into an `rmcp::model::Tool`.
+/// Shared by catalog export, `tools/list` byte sizing, and `RmcpToolAdapter`.
+pub(crate) fn descriptor_to_rmcp_tool(desc: ToolDescriptor) -> Tool {
+    let mut tool = Tool::new(desc.name, desc.description, Arc::new(desc.input_schema));
+    tool.title = desc.title;
+    tool.output_schema = desc.output_schema.map(Arc::new);
+    tool.annotations = Some(ToolAnnotations::from_raw(
+        None,
+        Some(desc.read_only_hint),
+        Some(desc.destructive_hint),
+        Some(desc.idempotent_hint),
+        Some(desc.open_world_hint),
+    ));
+    tool
+}
+
 /// Return the `rmcp::model::Tool` catalog entries allowed for `grant`.
 pub fn rmcp_catalog_for(grant: &GrantView) -> Vec<Tool> {
     catalog_for(grant)
         .into_iter()
-        .map(|desc| {
-            let mut tool = Tool::new(desc.name, desc.description, Arc::new(desc.input_schema));
-            tool.title = desc.title;
-            tool.output_schema = desc.output_schema.map(Arc::new);
-            tool.annotations = Some(ToolAnnotations::from_raw(
-                None,
-                Some(desc.read_only_hint),
-                Some(desc.destructive_hint),
-                Some(desc.idempotent_hint),
-                Some(desc.open_world_hint),
-            ));
-            tool
-        })
+        .map(descriptor_to_rmcp_tool)
         .collect()
 }
 
@@ -213,218 +215,6 @@ pub fn parse_tool_query(
         .validate()
         .map_err(|err| ToolServiceError::InvalidParams(err.code().to_owned()))?;
     Ok(query)
-}
-
-// ---------------------------------------------------------------------------
-// Grant/Version-Bound Byte-Budgeted `tools/list` Cursor Store
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CursorBinding {
-    grant_id: String,
-    policy_revision: u64,
-    profile: &'static str,
-    catalog_version: &'static str,
-    permissions: BTreeSet<ObserverPermission>,
-}
-
-impl CursorBinding {
-    fn from_grant(grant: &GrantView) -> Self {
-        Self {
-            grant_id: grant.grant_id.as_str().to_owned(),
-            policy_revision: grant.policy_revision.value(),
-            profile: grant.profile.as_str(),
-            catalog_version: OBSERVER_SCHEMA_VERSION,
-            permissions: grant.permissions.clone(),
-        }
-    }
-}
-
-struct CursorEntry {
-    binding: CursorBinding,
-    offset: usize,
-    expires_at: Instant,
-}
-
-#[derive(Default)]
-struct CursorStoreState {
-    entries: HashMap<String, CursorEntry>,
-    per_grant_order: HashMap<String, VecDeque<String>>,
-}
-
-/// In-memory opaque cursor store for deterministic, byte-budgeted `tools/list`
-/// pagination. Cursors are random handles bound to `(grant_id, policy_revision,
-/// profile, catalog_version, permissions)` with bounded TTL and per-grant cap.
-pub struct ListCursorStore {
-    ttl: Duration,
-    max_per_grant: usize,
-    state: Mutex<CursorStoreState>,
-}
-
-impl Default for ListCursorStore {
-    fn default() -> Self {
-        Self::new(
-            Duration::from_secs(crate::limits::CURSOR_TTL_SECS),
-            crate::limits::MAX_CURSORS_PER_GRANT,
-        )
-    }
-}
-
-impl ListCursorStore {
-    pub fn new(ttl: Duration, max_per_grant: usize) -> Self {
-        Self {
-            ttl,
-            max_per_grant: max_per_grant.max(1),
-            state: Mutex::new(CursorStoreState::default()),
-        }
-    }
-
-    pub fn paginate_for_grant(
-        &self,
-        grant: &GrantView,
-        rpc_id: &Value,
-        cursor: Option<&str>,
-        max_wire_bytes: usize,
-        now: Instant,
-    ) -> Result<(Vec<ToolDescriptor>, Option<String>), ToolServiceError> {
-        let all_tools = catalog_for(grant);
-        let binding = CursorBinding::from_grant(grant);
-
-        let start_offset = if let Some(handle) = cursor {
-            if handle.is_empty() || handle.len() > MAX_CURSOR_HANDLE_CHARS {
-                return Err(ToolServiceError::InvalidParams("invalid_cursor".into()));
-            }
-            let mut guard = self.state.lock().expect("cursor store mutex poisoned");
-            prune_expired(&mut guard, now);
-            let Some(entry) = guard.entries.get(handle) else {
-                return Err(ToolServiceError::InvalidParams("invalid_cursor".into()));
-            };
-            if entry.binding != binding || now > entry.expires_at {
-                return Err(ToolServiceError::InvalidParams("invalid_cursor".into()));
-            }
-            entry.offset
-        } else {
-            0
-        };
-
-        if start_offset >= all_tools.len() {
-            return Ok((Vec::new(), None));
-        }
-
-        // Pack as many tools as fit in `max_wire_bytes` including JSON-RPC envelope,
-        // `rpc_id`, `resultType`, and a worst-case opaque `nextCursor` when truncated.
-        let mut page = Vec::new();
-        for idx in start_offset..all_tools.len() {
-            let candidate = &all_tools[idx];
-            page.push(candidate.clone());
-            let has_more = idx + 1 < all_tools.len();
-            let placeholder_cursor = if has_more {
-                Some("cur-00000000000000000000000000000000")
-            } else {
-                None
-            };
-            let wire_len = measure_list_tools_wire_bytes(rpc_id, &page, placeholder_cursor);
-            if wire_len > max_wire_bytes {
-                page.pop();
-                if page.is_empty() {
-                    return Err(ToolServiceError::InvalidParams("result_too_large".into()));
-                }
-                break;
-            }
-        }
-
-        let next_offset = start_offset + page.len();
-        if next_offset < all_tools.len() {
-            let handle = format!("cur-{}", uuid::Uuid::new_v4().simple());
-            let mut guard = self.state.lock().expect("cursor store mutex poisoned");
-            let state = &mut *guard;
-            prune_expired(state, now);
-            let queue = state
-                .per_grant_order
-                .entry(binding.grant_id.clone())
-                .or_default();
-            while queue.len() >= self.max_per_grant {
-                if let Some(oldest) = queue.pop_front() {
-                    state.entries.remove(&oldest);
-                }
-            }
-            queue.push_back(handle.clone());
-            state.entries.insert(
-                handle.clone(),
-                CursorEntry {
-                    binding,
-                    offset: next_offset,
-                    expires_at: now + self.ttl,
-                },
-            );
-            Ok((page, Some(handle)))
-        } else {
-            Ok((page, None))
-        }
-    }
-
-    pub fn revoke_grant(&self, grant_id: &str) {
-        let mut guard = self.state.lock().expect("cursor store mutex poisoned");
-        if let Some(queue) = guard.per_grant_order.remove(grant_id) {
-            for handle in queue {
-                guard.entries.remove(&handle);
-            }
-        }
-    }
-}
-
-fn prune_expired(state: &mut CursorStoreState, now: Instant) {
-    state.entries.retain(|_, entry| now <= entry.expires_at);
-    for queue in state.per_grant_order.values_mut() {
-        queue.retain(|handle| state.entries.contains_key(handle));
-    }
-    state.per_grant_order.retain(|_, queue| !queue.is_empty());
-}
-
-fn measure_list_tools_wire_bytes(
-    rpc_id: &Value,
-    tools: &[ToolDescriptor],
-    next_cursor: Option<&str>,
-) -> usize {
-    let serialized_tools: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            let mut obj = Map::new();
-            obj.insert("name".into(), Value::String(t.name.clone()));
-            if let Some(ref title) = t.title {
-                obj.insert("title".into(), Value::String(title.clone()));
-            }
-            obj.insert("description".into(), Value::String(t.description.clone()));
-            obj.insert("inputSchema".into(), Value::Object(t.input_schema.clone()));
-            if let Some(ref out) = t.output_schema {
-                obj.insert("outputSchema".into(), Value::Object(out.clone()));
-            }
-            obj.insert(
-                "annotations".into(),
-                json!({
-                    "readOnlyHint": t.read_only_hint,
-                    "destructiveHint": t.destructive_hint,
-                    "idempotentHint": t.idempotent_hint,
-                    "openWorldHint": t.open_world_hint,
-                }),
-            );
-            Value::Object(obj)
-        })
-        .collect();
-
-    let mut result = Map::new();
-    result.insert("tools".into(), Value::Array(serialized_tools));
-    if let Some(cur) = next_cursor {
-        result.insert("nextCursor".into(), Value::String(cur.to_owned()));
-    }
-    result.insert("resultType".into(), Value::String("complete".into()));
-
-    let envelope = json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "result": Value::Object(result),
-    });
-    serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(usize::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -666,11 +456,15 @@ fn build_output_envelope_schema(
 
     let mut root = Map::new();
     root.insert("$schema".into(), Value::String(JSON_SCHEMA_2020_12.into()));
+    // Root `type: "object"` satisfies MCP 2025-11-25 outputSchema rules while
+    // `oneOf` + `unevaluatedProperties: false` keep both envelope branches closed.
+    root.insert("type".into(), json!("object"));
     root.insert("$defs".into(), Value::Object(defs));
     root.insert(
         "oneOf".into(),
         json!([success_branch, { "$ref": "#/$defs/ErrorEnvelope" }]),
     );
+    root.insert("unevaluatedProperties".into(), json!(false));
     root
 }
 
@@ -1042,6 +836,13 @@ fn execution_output_schema() -> Map<String, Value> {
         "ExecutionSummary",
         vec![
             (
+                "ExecutionMode",
+                json!({
+                    "type": "string",
+                    "enum": ["strict", "extended", "hybrid"]
+                }),
+            ),
+            (
                 "ExecutionTier",
                 json!({
                     "type": "object",
@@ -1052,7 +853,7 @@ fn execution_output_schema() -> Map<String, Value> {
                         "discretization": { "$ref": "#/$defs/DomainId" },
                         "device": { "$ref": "#/$defs/DomainId" },
                         "precision": { "$ref": "#/$defs/DomainId" },
-                        "mode": { "$ref": "#/$defs/DomainId" },
+                        "mode": { "$ref": "#/$defs/ExecutionMode" },
                         "intent_source": { "$ref": "#/$defs/DomainId" }
                     }
                 }),
@@ -1068,7 +869,7 @@ fn execution_output_schema() -> Map<String, Value> {
                         "discretization": { "$ref": "#/$defs/DomainId" },
                         "device": { "$ref": "#/$defs/DomainId" },
                         "precision": { "$ref": "#/$defs/DomainId" },
-                        "mode": { "$ref": "#/$defs/DomainId" },
+                        "mode": { "$ref": "#/$defs/ExecutionMode" },
                         "launcher_override": { "type": "boolean" }
                     }
                 }),
@@ -1084,7 +885,7 @@ fn execution_output_schema() -> Map<String, Value> {
                         "discretization": { "$ref": "#/$defs/DomainId" },
                         "device": { "$ref": "#/$defs/DomainId" },
                         "precision": { "$ref": "#/$defs/DomainId" },
-                        "mode": { "$ref": "#/$defs/DomainId" },
+                        "mode": { "$ref": "#/$defs/ExecutionMode" },
                         "runtime_family": { "$ref": "#/$defs/DomainId" },
                         "engine_id": { "$ref": "#/$defs/DomainId" },
                         "worker_kind": { "$ref": "#/$defs/DomainId" }
@@ -1109,7 +910,7 @@ fn execution_output_schema() -> Map<String, Value> {
                         "discretization": { "$ref": "#/$defs/DomainId" },
                         "device": { "$ref": "#/$defs/DomainId" },
                         "precision": { "$ref": "#/$defs/DomainId" },
-                        "mode": { "$ref": "#/$defs/DomainId" },
+                        "mode": { "$ref": "#/$defs/ExecutionMode" },
                         "attempt_id": { "$ref": "#/$defs/DomainId" },
                         "device_identity": { "$ref": "#/$defs/DomainId" }
                     }
@@ -1203,6 +1004,20 @@ fn execution_output_schema() -> Map<String, Value> {
     )
 }
 
+fn stage_metric_branch(name_schema: Value, unit_const: &'static str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "unit"],
+        "properties": {
+            "name": name_schema,
+            "value": { "type": "number" },
+            "unit": { "const": unit_const },
+            "threshold": { "type": "number" }
+        }
+    })
+}
+
 fn solver_status_output_schema() -> Map<String, Value> {
     build_output_envelope_schema(
         "SolverStageSummary",
@@ -1210,29 +1025,17 @@ fn solver_status_output_schema() -> Map<String, Value> {
             (
                 "StageMetric",
                 json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["name", "value", "unit"],
-                    "properties": {
-                        "name": {
-                            "type": "string",
-                            "enum": [
-                                "max_torque_Apm",
-                                "max_torque_T",
-                                "max_rhs_norm_per_s",
-                                "total_energy_plateau_range_J",
-                                "relaxation_time_s",
-                                "steps",
-                                "numerical_stagnation"
-                            ]
-                        },
-                        "value": { "type": "number" },
-                        "unit": {
-                            "type": "string",
-                            "enum": ["A/m", "T", "1/s", "J", "s", "1"]
-                        },
-                        "threshold": { "type": "number" }
-                    }
+                    "oneOf": [
+                        stage_metric_branch(json!({ "const": "max_torque_Apm" }), "A/m"),
+                        stage_metric_branch(json!({ "const": "max_torque_T" }), "T"),
+                        stage_metric_branch(json!({ "const": "max_rhs_norm_per_s" }), "1/s"),
+                        stage_metric_branch(json!({ "const": "total_energy_plateau_range_J" }), "J"),
+                        stage_metric_branch(json!({ "const": "relaxation_time_s" }), "s"),
+                        stage_metric_branch(
+                            json!({ "type": "string", "enum": ["steps", "numerical_stagnation"] }),
+                            "1"
+                        )
+                    ]
                 }),
             ),
             (

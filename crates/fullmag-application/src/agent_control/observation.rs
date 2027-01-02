@@ -149,6 +149,19 @@ impl ReadQuery {
         }
     }
 
+    pub const fn expected_source(&self) -> ObservationSource {
+        match self {
+            Self::GetSession => ObservationSource::LiveSession,
+            Self::GetModel(_) => ObservationSource::SceneDocument,
+            Self::GetScript(_) => ObservationSource::AppliedScript,
+            Self::GetExecution(_) => ObservationSource::ExecutionIdentity,
+            Self::GetSolverStatus(_) => ObservationSource::StageExecution,
+            Self::GetPerformance(_) => ObservationSource::ProfilerWindow,
+            Self::GetDiagnostics(_) => ObservationSource::SessionDiagnostics,
+            Self::GetResults(_) => ObservationSource::ScalarAndStageResults,
+        }
+    }
+
     pub fn expected_ref(&self) -> Option<&LiveRef> {
         match self {
             Self::GetSession => None,
@@ -472,6 +485,45 @@ impl ScriptMetadata {
 // 4. fm_get_execution
 // ---------------------------------------------------------------------------
 
+/// Canonical execution mode vocabulary matching `fullmag_ir::ExecutionMode`
+/// (`strict | extended | hybrid`). Stage kinds such as `"relax"` are never valid modes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionModeCode {
+    Strict,
+    Extended,
+    Hybrid,
+}
+
+impl ExecutionModeCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Extended => "extended",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "strict" => Some(Self::Strict),
+            "extended" => Some(Self::Extended),
+            "hybrid" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+}
+
+impl From<fullmag_ir::ExecutionMode> for ExecutionModeCode {
+    fn from(value: fullmag_ir::ExecutionMode) -> Self {
+        match value {
+            fullmag_ir::ExecutionMode::Strict => Self::Strict,
+            fullmag_ir::ExecutionMode::Extended => Self::Extended,
+            fullmag_ir::ExecutionMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionTier {
@@ -479,7 +531,7 @@ pub struct ExecutionTier {
     pub discretization: String,
     pub device: String,
     pub precision: String,
-    pub mode: String,
+    pub mode: ExecutionModeCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_source: Option<String>,
 }
@@ -491,7 +543,7 @@ pub struct RequestedExecutionTier {
     pub discretization: String,
     pub device: String,
     pub precision: String,
-    pub mode: String,
+    pub mode: ExecutionModeCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_override: Option<bool>,
 }
@@ -503,7 +555,7 @@ pub struct ResolvedExecutionTier {
     pub discretization: String,
     pub device: String,
     pub precision: String,
-    pub mode: String,
+    pub mode: ExecutionModeCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,7 +571,7 @@ pub struct ExecutedExecutionTier {
     pub discretization: String,
     pub device: String,
     pub precision: String,
-    pub mode: String,
+    pub mode: ExecutionModeCode,
     pub attempt_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_identity: Option<String>,

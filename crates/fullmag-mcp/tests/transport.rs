@@ -1,9 +1,10 @@
 use bytes::Bytes;
 use fullmag_mcp::{
-    build_transport, ToolCallContext, ToolCallReply, ToolDescriptor, ToolListPage, ToolService,
-    ToolServiceError, ToolServiceFuture, WireProfile, JSONRPC_HEADER_MISMATCH_CODE,
-    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE, MAX_REQUEST_BODY_BYTES,
-    MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
+    build_transport, decode_percent_utf8, ToolCallContext, ToolCallReply, ToolDescriptor,
+    ToolListPage, ToolService, ToolServiceError, ToolServiceFuture, WireProfile,
+    JSONRPC_HEADER_MISMATCH_CODE, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
+    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2026_07_28,
 };
 use http::{header, Method, Request, StatusCode};
 use http_body::{Body, Frame};
@@ -488,7 +489,8 @@ async fn reject_header_mismatch_before_dispatch() {
         }),
     );
     let (status, _headers, body) = read_json_body(
-        svc.oneshot(bad_version_header)
+        svc.clone()
+            .oneshot(bad_version_header)
             .await
             .expect("infallible service"),
     )
@@ -500,6 +502,101 @@ async fn reject_header_mismatch_before_dispatch() {
         0,
         "mismatched MCP-Protocol-Version must not dispatch"
     );
+
+    // Case E (R07): Missing _meta["io.modelcontextprotocol/protocolVersion"] in strict 2026 profile.
+    let missing_meta_ver = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let (status, _headers, body) = read_json_body(
+        svc.clone()
+            .oneshot(missing_meta_ver)
+            .await
+            .expect("infallible service"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"]["code"], JSONRPC_HEADER_MISMATCH_CODE);
+    assert_eq!(
+        fake.total_calls(),
+        0,
+        "missing _meta protocolVersion must not dispatch in Modern2026"
+    );
+
+    // Case F (R07): Malformed percent-encoding in Mcp-Name rejected with -32020.
+    for bad_pct in ["fm%ZZping", "fm_synthetic_ping%2"] {
+        let bad_pct_req = post_json_request(
+            &[
+                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", bad_pct),
+            ],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "fm_synthetic_ping",
+                    "arguments": {},
+                    "_meta": modern_meta()
+                }
+            }),
+        );
+        let (status, _headers, body) = read_json_body(
+            svc.clone()
+                .oneshot(bad_pct_req)
+                .await
+                .expect("infallible service"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad pct {bad_pct}: {body}");
+        assert_eq!(body["error"]["code"], JSONRPC_HEADER_MISMATCH_CODE);
+    }
+    assert_eq!(fake.total_calls(), 0);
+
+    // Case G (R07): Valid percent-encoded Mcp-Name is accepted per 2026-07-28 Streamable HTTP.
+    assert_eq!(
+        decode_percent_utf8("narz%C4%99dzie").expect("utf8 percent decode"),
+        "narzędzie"
+    );
+    let encoded_name_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "fm%5Fsynthetic%5Fping"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_synthetic_ping",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    );
+    let (status, _headers, ok_body) = read_json_body(
+        svc.oneshot(encoded_name_req)
+            .await
+            .expect("infallible service"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "valid percent-encoded Mcp-Name must succeed: {ok_body}"
+    );
+    assert_eq!(ok_body["result"]["structuredContent"], json!({ "ok": true }));
+    assert_eq!(fake.tool_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -671,12 +768,102 @@ async fn legacy_handshake_is_explicit() {
         }),
     );
     let (status, _headers, bad_body) = read_json_body(
-        dual_svc.oneshot(bad_2026).await.expect("infallible"),
+        dual_svc
+            .clone()
+            .oneshot(bad_2026)
+            .await
+            .expect("infallible"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {bad_body}");
     assert_eq!(bad_body["error"]["code"], JSONRPC_HEADER_MISMATCH_CODE);
     assert_eq!(dual_fake.list_calls.load(Ordering::SeqCst), 1);
+
+    // 4. R07: Conflicting version declarations on `initialize` in dual mode fail with exact -32020,
+    //    while consistent unsupported versions fail with exact -32022.
+    let init_header_conflict = post_json_request(
+        &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION_2025_11_25,
+                "capabilities": {},
+                "clientInfo": { "name": "conflicting-client", "version": "0.1.0" }
+            }
+        }),
+    );
+    let (status, _headers, conflict_body) = read_json_body(
+        dual_svc
+            .clone()
+            .oneshot(init_header_conflict)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {conflict_body}");
+    assert_eq!(conflict_body["error"]["code"], JSONRPC_HEADER_MISMATCH_CODE);
+
+    let init_meta_conflict = post_json_request(
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 34,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION_2025_11_25,
+                "capabilities": {},
+                "clientInfo": { "name": "conflicting-client", "version": "0.1.0" },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION_2026_07_28
+                }
+            }
+        }),
+    );
+    let (status, _headers, meta_conflict_body) = read_json_body(
+        dual_svc
+            .clone()
+            .oneshot(init_meta_conflict)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {meta_conflict_body}");
+    assert_eq!(
+        meta_conflict_body["error"]["code"],
+        JSONRPC_HEADER_MISMATCH_CODE
+    );
+
+    let init_unsupported = post_json_request(
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 35,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1999-01-01",
+                "capabilities": {},
+                "clientInfo": { "name": "old-client", "version": "0.1.0" }
+            }
+        }),
+    );
+    let (status, _headers, unsupported_body) = read_json_body(
+        dual_svc
+            .oneshot(init_unsupported)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {unsupported_body}");
+    assert_eq!(
+        unsupported_body["error"]["code"],
+        JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE
+    );
+    assert_eq!(
+        unsupported_body["error"]["data"]["supported"],
+        json!([MCP_PROTOCOL_VERSION_2026_07_28, MCP_PROTOCOL_VERSION_2025_11_25])
+    );
 }
 
 #[tokio::test]
@@ -897,4 +1084,307 @@ async fn mounts_cleanly_on_axum_07_exact_route_service() {
         .expect("build sub-path request");
     let sub_resp = router.oneshot(sub_req).await.expect("infallible router");
     assert_eq!(sub_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn accepts_exact_32768_byte_request_and_rejects_32769() {
+    let fake = Arc::new(CountingFakeToolService::default());
+    let svc = build_transport(WireProfile::Modern2026, fake.clone());
+
+    let base = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": "exact-32k",
+        "method": "tools/list",
+        "params": { "_meta": modern_meta() }
+    }))
+    .expect("serialize");
+    assert!(base.len() < MAX_REQUEST_BODY_BYTES);
+
+    let mut exact_32768 = base.clone();
+    exact_32768.resize(MAX_REQUEST_BODY_BYTES, b' ');
+    assert_eq!(exact_32768.len(), 32_768);
+
+    let ok_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v2/mcp")
+        .header(header::HOST, "127.0.0.1:3271")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)
+        .header("Mcp-Method", "tools/list")
+        .body(Full::new(Bytes::from(exact_32768)))
+        .expect("build exact 32768 request");
+    let (status, _headers, ok_body) = read_json_body(
+        svc.clone()
+            .oneshot(ok_req)
+            .await
+            .expect("infallible service"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "exact 32 768 B request must be accepted: {ok_body}"
+    );
+    assert_eq!(fake.list_calls.load(Ordering::SeqCst), 1);
+
+    let mut over_32769 = base;
+    over_32769.resize(MAX_REQUEST_BODY_BYTES + 1, b' ');
+    assert_eq!(over_32769.len(), 32_769);
+
+    let too_big_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v2/mcp")
+        .header(header::HOST, "127.0.0.1:3271")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)
+        .header("Mcp-Method", "tools/list")
+        .body(Full::new(Bytes::from(over_32769)))
+        .expect("build 32769 request");
+    let too_big_resp = svc.oneshot(too_big_req).await.expect("infallible service");
+    assert_eq!(too_big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fake.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn maps_unauthorized_and_forbidden_to_http_401_and_403() {
+    struct RejectingToolService {
+        error: ToolServiceError,
+    }
+
+    impl ToolService for RejectingToolService {
+        fn list_tools<'a>(
+            &'a self,
+            _ctx: ToolCallContext,
+            _cursor: Option<String>,
+        ) -> ToolServiceFuture<'a, ToolListPage> {
+            let err = self.error.clone();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn call_tool<'a>(
+            &'a self,
+            _ctx: ToolCallContext,
+            _name: String,
+            _arguments: Map<String, Value>,
+        ) -> ToolServiceFuture<'a, ToolCallReply> {
+            let err = self.error.clone();
+            Box::pin(async move { Err(err) })
+        }
+    }
+
+    let unauth_svc = build_transport(
+        WireProfile::Modern2026,
+        Arc::new(RejectingToolService {
+            error: ToolServiceError::Unauthorized("grant revoked".into()),
+        }),
+    );
+    let list_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "u-1",
+            "method": "tools/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    );
+    let (status, headers, body) = read_json_body(
+        unauth_svc
+            .clone()
+            .oneshot(list_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert!(headers.get(header::WWW_AUTHENTICATE).is_some());
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body, json!({ "error": "unauthorized" }));
+
+    let call_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "fm_get_session"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "u-2",
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    );
+    let (status, _headers, body) = read_json_body(
+        unauth_svc.oneshot(call_req).await.expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(body, json!({ "error": "unauthorized" }));
+
+    let forbid_svc = build_transport(
+        WireProfile::Modern2026,
+        Arc::new(RejectingToolService {
+            error: ToolServiceError::Forbidden("missing permission".into()),
+        }),
+    );
+    let forbid_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "fm_get_model"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "f-1",
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_model",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    );
+    let (status, headers, body) = read_json_body(
+        forbid_svc.oneshot(forbid_req).await.expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body, json!({ "error": "forbidden" }));
+}
+
+#[tokio::test]
+async fn enforces_actual_http_response_64kib_cap() {
+    struct OversizedRawToolService;
+
+    impl ToolService for OversizedRawToolService {
+        fn list_tools<'a>(
+            &'a self,
+            _ctx: ToolCallContext,
+            _cursor: Option<String>,
+        ) -> ToolServiceFuture<'a, ToolListPage> {
+            let mut input_schema = Map::new();
+            input_schema.insert("type".into(), json!("object"));
+            input_schema.insert("additionalProperties".into(), json!(false));
+            let huge_tool = ToolDescriptor {
+                name: "fm_huge".into(),
+                title: Some("Huge".into()),
+                description: "d".repeat(MAX_RESPONSE_WIRE_BYTES + 1024),
+                input_schema,
+                output_schema: None,
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            };
+            Box::pin(async move {
+                Ok(ToolListPage {
+                    tools: vec![huge_tool],
+                    next_cursor: None,
+                })
+            })
+        }
+
+        fn call_tool<'a>(
+            &'a self,
+            _ctx: ToolCallContext,
+            _name: String,
+            _arguments: Map<String, Value>,
+        ) -> ToolServiceFuture<'a, ToolCallReply> {
+            let huge = json!({ "blob": "x".repeat(MAX_RESPONSE_WIRE_BYTES) });
+            let text_json = serde_json::to_string(&huge).expect("serialize");
+            Box::pin(async move {
+                Ok(ToolCallReply {
+                    text_json,
+                    structured_content: huge,
+                    is_error: false,
+                })
+            })
+        }
+    }
+
+    let svc = build_transport(WireProfile::Modern2026, Arc::new(OversizedRawToolService));
+
+    // Oversized tools/call response from rmcp must be blocked before emitting a single byte
+    // and converted into a valid bounded JSON-RPC error response <= 65 536 B.
+    let call_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "fm_huge"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "cap-call-1",
+            "method": "tools/call",
+            "params": {
+                "name": "fm_huge",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    );
+    let resp = svc.clone().oneshot(call_req).await.expect("infallible");
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    assert!(
+        raw.len() <= MAX_RESPONSE_WIRE_BYTES,
+        "actual HTTP body {} exceeded 64 KiB cap",
+        raw.len()
+    );
+    let parsed: Value = serde_json::from_slice(&raw).expect("overflow response must be valid JSON");
+    assert_eq!(parsed["id"], "cap-call-1");
+    assert_eq!(parsed["error"]["data"]["code"], "result_too_large");
+
+    // Oversized tools/list response from rmcp must likewise never exceed 65 536 B.
+    let list_req = post_json_request(
+        &[
+            ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "cap-list-1",
+            "method": "tools/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    );
+    let list_resp = svc.oneshot(list_req).await.expect("infallible");
+    let list_raw = list_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    assert!(
+        list_raw.len() <= MAX_RESPONSE_WIRE_BYTES,
+        "actual HTTP tools/list body {} exceeded 64 KiB cap",
+        list_raw.len()
+    );
+    let list_parsed: Value =
+        serde_json::from_slice(&list_raw).expect("overflow tools/list must be valid JSON");
+    assert_eq!(list_parsed["id"], "cap-list-1");
+    assert_eq!(list_parsed["error"]["data"]["code"], "result_too_large");
 }

@@ -9,10 +9,12 @@ pub mod catalog;
 pub mod errors;
 pub mod limits;
 pub mod observer;
+pub mod pagination;
+pub mod protocol;
 pub mod transport;
 pub mod wire;
 
-pub use catalog::{catalog_for, parse_tool_query, rmcp_catalog_for, ListCursorStore};
+pub use catalog::{catalog_for, parse_tool_query, rmcp_catalog_for};
 pub use errors::{domain_error_envelope, DomainErrorBody, WireError, WireErrorEnvelope};
 pub use limits::{
     CURSOR_TTL_SECS, DEFAULT_PAGE_LIMIT, MAX_CONCURRENT_RPCS_PER_GRANT,
@@ -22,6 +24,8 @@ pub use limits::{
     MAX_RPC_ID_BYTES, MAX_STAGE_IDS, OBSERVER_SCHEMA_VERSION,
 };
 pub use observer::ObserverToolService;
+pub use pagination::{measure_list_tools_wire_bytes, ListCursorStore};
+pub use protocol::{decode_percent_utf8, ProtocolRejection, ValidatedRequest};
 pub use transport::{
     build_transport, McpBody, McpService, ToolCallContext, ToolCallReply, ToolDescriptor,
     ToolListPage, ToolService, ToolServiceError, ToolServiceFuture, WireProfile,

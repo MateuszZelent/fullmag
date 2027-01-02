@@ -1,28 +1,33 @@
+use bytes::Bytes;
 use fullmag_application::agent_control::{
     AllowedSiParameter, Availability, DecimalU64, DiagnosticEntry, DiagnosticSeverity,
     DiagnosticsPage, ExecutedExecutionTier, ExecutionEvidence, ExecutionFallbackRecord,
-    ExecutionSummary, ExecutionTier, FiniteF64, GrantId, GrantProfile, GrantView, LiveRef,
-    ModelMaterialSummary, ModelObjectSummary, ModelSummary, Observation, ObservationData,
-    ObservationSource, Observer, ObserverPermission, OperationAvailability, PerformanceSummary,
-    Principal, PrincipalId, QualificationStatus, QualificationSummary, QuantityValueStatus,
-    RateMeasurement, ReadContext, ReadError, ReadFuture, ReadQuery, RequestedExecutionTier,
-    ResolvedExecutionTier, ResultsSummary, SafeParamValue, ScalarObservation, ScalarQuantityEntry,
-    ScriptDiskState, ScriptDivergenceReason, ScriptMetadata, ScriptSceneSyncState,
-    ScriptSourceKind, SessionActiveLaneSummary, SessionPin, SessionSourceAvailability,
-    SessionSummary, SiParameterValue, SolverStageSummary, StageMetric, StageMetricName,
-    StageResultRef, StageStopReasonCode, StageTimingsMs, StepRange, WarningCode,
+    ExecutionModeCode, ExecutionSummary, ExecutionTier, FiniteF64, GrantId, GrantProfile,
+    GrantView, LiveRef, ModelMaterialSummary, ModelObjectSummary, ModelSummary, Observation,
+    ObservationData, ObservationSource, Observer, ObserverPermission, OperationAvailability,
+    PerformanceSummary, Principal, PrincipalId, QualificationStatus, QualificationSummary,
+    QuantityValueStatus, RateMeasurement, ReadContext, ReadError, ReadFuture, ReadQuery,
+    RequestedExecutionTier, ResolvedExecutionTier, ResultsSummary, SafeParamValue,
+    ScalarObservation, ScalarQuantityEntry, ScriptDiskState, ScriptDivergenceReason,
+    ScriptMetadata, ScriptSceneSyncState, ScriptSourceKind, SessionActiveLaneSummary, SessionPin,
+    SessionSourceAvailability, SessionSummary, SiParameterValue, SolverStageSummary, StageMetric,
+    StageMetricName, StageResultRef, StageStopReasonCode, StageTimingsMs, StepRange, WarningCode,
     OBSERVER_AUDIENCE,
 };
 use fullmag_mcp::{
-    catalog_for, encode_error, encode_result, measure_call_tool_wire_bytes, parse_tool_query,
-    validate_against_schema, ListCursorStore, ObserverToolService, RequestId, ToolCallContext,
-    ToolDescriptor, ToolService, ToolServiceError, WireError, MAX_RESPONSE_WIRE_BYTES,
-    OBSERVER_SCHEMA_VERSION,
+    build_transport, catalog_for, encode_error, encode_result, measure_call_tool_wire_bytes,
+    measure_list_tools_wire_bytes, parse_tool_query, validate_against_schema, ListCursorStore,
+    ObserverToolService, RequestId, ToolCallContext, ToolDescriptor, ToolService, ToolServiceError,
+    WireError, WireProfile, MAX_CURSORS_PER_GRANT, MAX_RESPONSE_WIRE_BYTES,
+    MCP_PROTOCOL_VERSION_2026_07_28, OBSERVER_SCHEMA_VERSION,
 };
+use http::{header, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tower::ServiceExt;
 
 const EXPECTED_TOOLS: [&str; 8] = [
     "fm_get_session",
@@ -101,11 +106,22 @@ fn assert_schema_closed_and_self_contained(
         _ => false,
     };
     if is_object_schema {
-        assert_eq!(
-            obj.get("additionalProperties"),
-            Some(&Value::Bool(false)),
-            "object schema at {path} must declare additionalProperties: false"
-        );
+        let is_union_root = obj.get("oneOf").is_some()
+            && obj.get("properties").is_none()
+            && obj.get("patternProperties").is_none();
+        if is_union_root {
+            assert_eq!(
+                obj.get("unevaluatedProperties"),
+                Some(&Value::Bool(false)),
+                "union object root at {path} must declare unevaluatedProperties: false"
+            );
+        } else {
+            assert_eq!(
+                obj.get("additionalProperties"),
+                Some(&Value::Bool(false)),
+                "object schema at {path} must declare additionalProperties: false"
+            );
+        }
     }
 
     for (k, v) in obj {
@@ -212,26 +228,30 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
             truncated: false,
             next_cursor: None,
         },
-        "fm_get_script" => Observation {
-            ref_pin,
-            source: ObservationSource::AppliedScript,
-            revision: rev,
-            availability: Availability::Available,
-            data: Some(ObservationData::Script(ScriptMetadata {
-                source_kind: ScriptSourceKind::UserApplied,
-                content_sha256: "a".repeat(64),
-                script_revision: DecimalU64::new(5),
-                linked_scene_revision: DecimalU64::new(26),
-                current_scene_revision: Some(DecimalU64::new(27)),
-                generated_scene_sha256: Some("b".repeat(64)),
-                scene_sync_state: ScriptSceneSyncState::Diverged,
-                divergence_reason: Some(ScriptDivergenceReason::SceneRevisionChanged),
-                disk_state: ScriptDiskState::Unknown,
-            })),
-            warnings: vec![],
-            truncated: false,
-            next_cursor: None,
-        },
+        "fm_get_script" => {
+            let mut script_ref = ref_pin;
+            script_ref.script_revision = Some(DecimalU64::new(5));
+            Observation {
+                ref_pin: script_ref,
+                source: ObservationSource::AppliedScript,
+                revision: DecimalU64::new(5),
+                availability: Availability::Available,
+                data: Some(ObservationData::Script(ScriptMetadata {
+                    source_kind: ScriptSourceKind::UserApplied,
+                    content_sha256: "a".repeat(64),
+                    script_revision: DecimalU64::new(5),
+                    linked_scene_revision: DecimalU64::new(26),
+                    current_scene_revision: Some(DecimalU64::new(27)),
+                    generated_scene_sha256: Some("b".repeat(64)),
+                    scene_sync_state: ScriptSceneSyncState::Diverged,
+                    divergence_reason: Some(ScriptDivergenceReason::SceneRevisionChanged),
+                    disk_state: ScriptDiskState::Unknown,
+                })),
+                warnings: vec![],
+                truncated: false,
+                next_cursor: None,
+            }
+        }
         "fm_get_execution" => Observation {
             ref_pin,
             source: ObservationSource::ExecutionIdentity,
@@ -243,7 +263,7 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
                     discretization: "fdm".into(),
                     device: "auto".into(),
                     precision: "double".into(),
-                    mode: "relax".into(),
+                    mode: ExecutionModeCode::Strict,
                     intent_source: Some("scene.study.requested_execution".into()),
                 }),
                 requested: Some(RequestedExecutionTier {
@@ -251,7 +271,7 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
                     discretization: "fdm".into(),
                     device: "gpu".into(),
                     precision: "double".into(),
-                    mode: "relax".into(),
+                    mode: ExecutionModeCode::Strict,
                     launcher_override: Some(true),
                 }),
                 resolved: Some(ResolvedExecutionTier {
@@ -259,7 +279,7 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
                     discretization: "fdm".into(),
                     device: "gpu".into(),
                     precision: "double".into(),
-                    mode: "relax".into(),
+                    mode: ExecutionModeCode::Strict,
                     runtime_family: Some("cuda".into()),
                     engine_id: Some("fdm-cuda".into()),
                     worker_kind: Some("accepted_worker".into()),
@@ -269,7 +289,7 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
                     discretization: "fdm".into(),
                     device: "gpu".into(),
                     precision: "double".into(),
-                    mode: "relax".into(),
+                    mode: ExecutionModeCode::Strict,
                     attempt_id: "a-2".into(),
                     device_identity: Some("gpu-0".into()),
                 }),
@@ -463,6 +483,13 @@ fn observer_catalog_is_exact() {
             .output_schema
             .as_ref()
             .unwrap_or_else(|| panic!("{} must define outputSchema", tool.name));
+        // R07 / T094: MCP 2025-11-25 requires root `type: "object"` on outputSchema.
+        assert_eq!(
+            output_schema.get("type"),
+            Some(&json!("object")),
+            "{}.outputSchema must declare root type: \"object\" for 2025-11-25 compatibility",
+            tool.name
+        );
         let output_val = Value::Object(output_schema.clone());
         let output_defs = output_schema.get("$defs").and_then(Value::as_object);
         assert_schema_closed_and_self_contained(
@@ -573,13 +600,26 @@ fn observer_catalog_is_exact() {
         "policy_revision bump must invalidate cursor"
     );
 
-    // Expired cursor is rejected.
-    let after_ttl = now + Duration::from_secs(61);
+    // S02: Unified expiry rule (`now >= expires_at` is expired, matching GrantStore).
+    let just_before_ttl = now + Duration::from_secs(60) - Duration::from_nanos(1);
     assert!(
         store
-            .paginate_for_grant(&grant, &rpc_id, Some(&issued_cursor), page_budget, after_ttl)
+            .paginate_for_grant(
+                &grant,
+                &rpc_id,
+                Some(&issued_cursor),
+                page_budget,
+                just_before_ttl
+            )
+            .is_ok(),
+        "cursor must still be valid 1ns before TTL expiry"
+    );
+    let exact_ttl = now + Duration::from_secs(60);
+    assert!(
+        store
+            .paginate_for_grant(&grant, &rpc_id, Some(&issued_cursor), page_budget, exact_ttl)
             .is_err(),
-        "expired cursor must be rejected"
+        "cursor must expire at exact TTL boundary (now >= expires_at)"
     );
 }
 
@@ -1080,4 +1120,528 @@ async fn wire_budget_includes_text_copy() {
         matches!(rev_res, Err(ToolServiceError::Unauthorized(_))),
         "GrantRevoked must fail closed as Unauthorized without returning data"
     );
+
+    // -----------------------------------------------------------------------
+    // B05: Real HTTP McpService wire-byte verification (65 535 / 65 536 / 65 537 B)
+    // across tools/call, tools/list, server/discover, errors, and HTTP 401/403!
+    // -----------------------------------------------------------------------
+    struct FixedObservationObserver {
+        observation: Observation,
+    }
+    impl Observer for FixedObservationObserver {
+        fn read<'a>(&'a self, _ctx: ReadContext, _query: ReadQuery) -> ReadFuture<'a> {
+            let obs = self.observation.clone();
+            Box::pin(async move { Ok(obs) })
+        }
+    }
+
+    fn build_http_post(
+        read_ctx: Option<ReadContext>,
+        method: &str,
+        tool_name: Option<&str>,
+        body: &Value,
+    ) -> Request<Full<Bytes>> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/mcp")
+            .header(header::HOST, "127.0.0.1:3271")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)
+            .header("Mcp-Method", method);
+        if let Some(name) = tool_name {
+            builder = builder.header("Mcp-Name", name);
+        }
+        let mut req = builder
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(body).expect("serialize request"),
+            )))
+            .expect("build HTTP request");
+        if let Some(ctx) = read_ctx {
+            req.extensions_mut().insert(ctx);
+        }
+        req
+    }
+
+    let make_read_ctx = |g: &GrantView, req_id: &str| ReadContext {
+        request_id: req_id.to_owned(),
+        principal: g.principal.clone(),
+        grant_id: g.grant_id.clone(),
+        profile: g.profile,
+        policy_revision: g.policy_revision,
+        permissions: g.permissions.clone(),
+        session_pin: g.session_pin.clone(),
+    };
+
+    let modern_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION_2026_07_28,
+        "io.modelcontextprotocol/clientInfo": { "name": "p02-http-test", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
+    // 1. Exact 65 535, 65 536, and 65 537 bytes on REAL HTTP body emitted by McpService!
+    let tuned_service = build_transport(
+        WireProfile::Modern2026,
+        Arc::new(ObserverToolService::new(Arc::new(FixedObservationObserver {
+            observation: cur_obs.clone(),
+        }))),
+    );
+    let expected_arg = serde_json::to_value(sample_live_ref()).expect("live ref");
+
+    for (rpc_id_str, expected_len, expect_error) in [
+        (format!("budget-0{}", "i".repeat(delta - 1)), 65_535usize, false),
+        (format!("budget-0{}", "i".repeat(delta)), 65_536usize, false),
+        (format!("budget-0{}", "i".repeat(delta + 1)), 0usize, true),
+    ] {
+        let req = build_http_post(
+            Some(make_read_ctx(&grant, "req-b")),
+            "tools/call",
+            Some("fm_get_model"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id_str,
+                "method": "tools/call",
+                "params": {
+                    "name": "fm_get_model",
+                    "arguments": { "expected": expected_arg },
+                    "_meta": modern_meta
+                }
+            }),
+        );
+        let resp = tuned_service.clone().oneshot(req).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect HTTP body")
+            .to_bytes();
+        assert!(
+            raw_bytes.len() <= MAX_RESPONSE_WIRE_BYTES,
+            "actual HTTP body length {} exceeded 65 536 B",
+            raw_bytes.len()
+        );
+        let parsed: Value = serde_json::from_slice(&raw_bytes).expect("valid JSON HTTP body");
+        if expect_error {
+            assert_eq!(parsed["result"]["isError"], json!(true));
+            assert_eq!(
+                parsed["result"]["structuredContent"]["error"]["code"],
+                json!("result_too_large")
+            );
+            validate_against_schema(&model_schema, &parsed["result"]["structuredContent"])
+                .expect("HTTP result_too_large must satisfy outputSchema");
+        } else {
+            assert_eq!(
+                raw_bytes.len(),
+                expected_len,
+                "actual rmcp HTTP body byte length must match exact measured budget ({expected_len})"
+            );
+            assert_eq!(parsed["result"]["isError"], json!(false));
+            let text_str = parsed["result"]["content"][0]["text"]
+                .as_str()
+                .expect("TextContent present");
+            let text_parsed: Value = serde_json::from_str(text_str).expect("TextContent JSON");
+            assert_eq!(text_parsed, parsed["result"]["structuredContent"]);
+        }
+    }
+
+    // 2. Real HTTP tools/list with max-length 128-byte string id: verify every page <= 65 536 B
+    //    AND exact byte parity with measure_list_tools_wire_bytes (including rmcp 3.17.1 fields).
+    let max_len_rpc_id = "l".repeat(128);
+    let mut http_tool_names = Vec::new();
+    let mut http_cursor: Option<String> = None;
+    for _ in 0..16 {
+        let mut params = json!({ "_meta": modern_meta });
+        if let Some(ref cur) = http_cursor {
+            params["cursor"] = json!(cur);
+        }
+        let req = build_http_post(
+            Some(make_read_ctx(&grant, "req-list")),
+            "tools/list",
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": max_len_rpc_id,
+                "method": "tools/list",
+                "params": params
+            }),
+        );
+        let resp = tuned_service.clone().oneshot(req).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect tools/list HTTP body")
+            .to_bytes();
+        assert!(
+            raw_bytes.len() <= MAX_RESPONSE_WIRE_BYTES,
+            "actual HTTP tools/list page {} bytes exceeded 65 536 B",
+            raw_bytes.len()
+        );
+        let parsed: Value = serde_json::from_slice(&raw_bytes).expect("valid tools/list JSON");
+        let page_tools = parsed["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(!page_tools.is_empty());
+        let page_descs: Vec<ToolDescriptor> = page_tools
+            .iter()
+            .map(|t| find_tool(&catalog_for(&grant), t["name"].as_str().unwrap()).clone())
+            .collect();
+        let next_cur = parsed["result"]["nextCursor"].as_str().map(str::to_owned);
+        let predicted = measure_list_tools_wire_bytes(
+            &json!(max_len_rpc_id),
+            &page_descs,
+            next_cur.as_deref(),
+        );
+        let result_keys: Vec<&str> = parsed["result"]
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(parsed["result"]["ttlMs"], json!(0));
+        assert_eq!(parsed["result"]["cacheScope"], json!("private"));
+        assert_eq!(
+            raw_bytes.len(),
+            predicted,
+            "tools/list measurement must match actual rmcp 3.17.1 HTTP output byte-for-byte (result keys={result_keys:?}, ttlMs={}, cacheScope={})",
+            parsed["result"]["ttlMs"],
+            parsed["result"]["cacheScope"]
+        );
+        http_tool_names.extend(
+            page_tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned()),
+        );
+        http_cursor = next_cur;
+        if http_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(http_tool_names, EXPECTED_TOOLS);
+
+    // 3. Real HTTP server/discover with max-length 128-byte string id fits strictly <= 65 536 B.
+    let discover_req = build_http_post(
+        Some(make_read_ctx(&grant, "req-disc")),
+        "server/discover",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": max_len_rpc_id,
+            "method": "server/discover",
+            "params": { "_meta": modern_meta }
+        }),
+    );
+    let disc_resp = tuned_service.clone().oneshot(discover_req).await.expect("infallible");
+    assert_eq!(disc_resp.status(), StatusCode::OK);
+    let disc_bytes = disc_resp.into_body().collect().await.expect("collect").to_bytes();
+    assert!(disc_bytes.len() <= MAX_RESPONSE_WIRE_BYTES);
+
+    // 4. Real HTTP mid-read GrantRevoked -> HTTP 401 Unauthorized, and missing permission -> HTTP 403 Forbidden.
+    let revoked_http = build_transport(
+        WireProfile::Modern2026,
+        Arc::new(ObserverToolService::new(Arc::new(RevokedObserver))),
+    );
+    let rev_http_req = build_http_post(
+        Some(make_read_ctx(&grant, "req-rev-http")),
+        "tools/call",
+        Some("fm_get_session"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "rev-http-1",
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {},
+                "_meta": modern_meta
+            }
+        }),
+    );
+    let rev_http_resp = revoked_http.oneshot(rev_http_req).await.expect("infallible");
+    assert_eq!(rev_http_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let mut narrow_grant = full_grant("grant-session-only", 1);
+    narrow_grant.permissions = BTreeSet::from([ObserverPermission::SessionRead]);
+    let forbid_http_req = build_http_post(
+        Some(make_read_ctx(&narrow_grant, "req-forbid-http")),
+        "tools/call",
+        Some("fm_get_model"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "forbid-http-1",
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_model",
+                "arguments": { "expected": expected_arg },
+                "_meta": modern_meta
+            }
+        }),
+    );
+    let forbid_http_resp = tuned_service.oneshot(forbid_http_req).await.expect("infallible");
+    assert_eq!(forbid_http_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn semantic_observation_invariants_and_utf8_byte_bounds() {
+    let grant = full_grant("grant-sem", 1);
+    let tools = catalog_for(&grant);
+
+    // 1. R08: Available ScriptMetadata with null or mismatched ref.script_revision -> rejected!
+    let mut script_null_ref = sample_observation_for_tool("fm_get_script");
+    script_null_ref.ref_pin.script_revision = None;
+    assert!(matches!(
+        encode_result(RequestId::Number(1), "req-s1", script_null_ref),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    let mut script_wrong_ref = sample_observation_for_tool("fm_get_script");
+    script_wrong_ref.ref_pin.script_revision = Some(DecimalU64::new(999));
+    assert!(matches!(
+        encode_result(RequestId::Number(2), "req-s2", script_wrong_ref),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    let mut script_scene_mismatch = sample_observation_for_tool("fm_get_script");
+    script_scene_mismatch.ref_pin.scene_revision = Some(DecimalU64::new(99));
+    assert!(matches!(
+        encode_result(RequestId::Number(3), "req-s3", script_scene_mismatch),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    // 2. R08: Non-canonical execution mode ("relax") rejected by ExecutionSummary outputSchema.
+    let exec_schema = find_tool(&tools, "fm_get_execution")
+        .output_schema
+        .as_ref()
+        .unwrap();
+    let valid_exec = encode_result(
+        RequestId::Number(4),
+        "req-e1",
+        sample_observation_for_tool("fm_get_execution"),
+    )
+    .expect("valid execution");
+    let mut bad_mode_json = valid_exec.structured_content.clone();
+    bad_mode_json["data"]["authored"]["mode"] = json!("relax");
+    assert!(
+        validate_against_schema(exec_schema, &bad_mode_json).is_err(),
+        "execution outputSchema must reject non-canonical mode \"relax\""
+    );
+
+    // 3. R08: executed.is_some() requires attempt_bound_proof=true, solve_started_proof=true,
+    //    and matching ref.attempt_id.
+    let mut exec_no_attempt_proof = sample_observation_for_tool("fm_get_execution");
+    if let Some(ObservationData::Execution(ref mut ex)) = exec_no_attempt_proof.data {
+        ex.evidence.attempt_bound_proof = false;
+    }
+    assert!(matches!(
+        encode_result(RequestId::Number(5), "req-e2", exec_no_attempt_proof),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    let mut exec_wrong_attempt = sample_observation_for_tool("fm_get_execution");
+    if let Some(ObservationData::Execution(ref mut ex)) = exec_wrong_attempt.data {
+        ex.executed.as_mut().unwrap().attempt_id = "other-attempt".into();
+    }
+    assert!(matches!(
+        encode_result(RequestId::Number(6), "req-e3", exec_wrong_attempt),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    // 4. R08: reason == MaxSteps cannot report converged == true.
+    let mut bad_max_steps = sample_observation_for_tool("fm_get_solver_status");
+    if let Some(ObservationData::SolverStatus(ref mut st)) = bad_max_steps.data {
+        st.reason = Some(StageStopReasonCode::MaxSteps);
+        st.converged = true;
+    }
+    assert!(matches!(
+        encode_result(RequestId::Number(7), "req-st1", bad_max_steps),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    // 5. R08: StageMetricName <-> SI unit mismatch rejected by BOTH encode_result AND schema.
+    let mut bad_unit_obs = sample_observation_for_tool("fm_get_solver_status");
+    if let Some(ObservationData::SolverStatus(ref mut st)) = bad_unit_obs.data {
+        st.metric = Some(StageMetric {
+            name: StageMetricName::MaxTorqueApm,
+            value: FiniteF64::new(1e-4).unwrap(),
+            unit: "T".into(),
+            threshold: None,
+        });
+    }
+    assert!(matches!(
+        encode_result(RequestId::Number(8), "req-st2", bad_unit_obs),
+        Err(WireError::InvalidObservationState(_))
+    ));
+
+    let solver_schema = find_tool(&tools, "fm_get_solver_status")
+        .output_schema
+        .as_ref()
+        .unwrap();
+    let mut bad_unit_json = encode_result(
+        RequestId::Number(9),
+        "req-st3",
+        sample_observation_for_tool("fm_get_solver_status"),
+    )
+    .unwrap()
+    .structured_content;
+    bad_unit_json["data"]["metric"]["unit"] = json!("T");
+    assert!(
+        validate_against_schema(solver_schema, &bad_unit_json).is_err(),
+        "solver_status outputSchema must reject max_torque_Apm with unit T"
+    );
+
+    // 6. R08: Wrong ObservationSource even on Unavailable is rejected by ObserverToolService.
+    struct WrongSourceObserver;
+    impl Observer for WrongSourceObserver {
+        fn read<'a>(&'a self, _ctx: ReadContext, _query: ReadQuery) -> ReadFuture<'a> {
+            Box::pin(async move {
+                Ok(Observation::unavailable(
+                    sample_live_ref(),
+                    ObservationSource::AppliedScript, // wrong for fm_get_model!
+                    DecimalU64::ZERO,
+                    vec![WarningCode::SceneNotLoaded],
+                ))
+            })
+        }
+    }
+    let wrong_src_svc = ObserverToolService::new(Arc::new(WrongSourceObserver));
+    let mut ext = http::Extensions::new();
+    ext.insert(ReadContext {
+        request_id: "req-wrong-src".into(),
+        principal: grant.principal.clone(),
+        grant_id: grant.grant_id.clone(),
+        profile: grant.profile,
+        policy_revision: grant.policy_revision,
+        permissions: grant.permissions.clone(),
+        session_pin: grant.session_pin.clone(),
+    });
+    let mut model_args = Map::new();
+    model_args.insert(
+        "expected".into(),
+        serde_json::to_value(sample_live_ref()).unwrap(),
+    );
+    let wrong_src_res = wrong_src_svc
+        .call_tool(
+            ToolCallContext {
+                protocol_version: MCP_PROTOCOL_VERSION_2026_07_28.into(),
+                rpc_request_id: json!(10),
+                extensions: Arc::new(ext),
+            },
+            "fm_get_model".into(),
+            model_args,
+        )
+        .await;
+    assert!(matches!(wrong_src_res, Err(ToolServiceError::Internal(_))));
+
+    // 7. R08: Separate JSON Schema 2020-12 §6.3.1 Unicode codepoint `maxLength`
+    //    vs UTF-8 byte-length domain-ID checks.
+    let polish_200_chars_400_bytes = "ż".repeat(200);
+    assert_eq!(polish_200_chars_400_bytes.chars().count(), 200);
+    assert_eq!(polish_200_chars_400_bytes.len(), 400);
+
+    let model_input_schema = &find_tool(&tools, "fm_get_model").input_schema;
+    let mut utf8_args = Map::new();
+    utf8_args.insert(
+        "expected".into(),
+        serde_json::to_value(sample_live_ref()).unwrap(),
+    );
+    utf8_args.insert("object_id".into(), json!(polish_200_chars_400_bytes));
+    // Valid per JSON Schema 2020-12 maxLength (200 Unicode scalar values <= 256):
+    validate_against_schema(model_input_schema, &Value::Object(utf8_args.clone()))
+        .expect("JSON Schema maxLength counts Unicode codepoints, not UTF-8 bytes");
+    // Yet rejected by domain UTF-8 byte-length validation (400 > 256 bytes):
+    assert!(
+        parse_tool_query(&grant, "fm_get_model", &utf8_args).is_err(),
+        "parse_tool_query must reject > 256 UTF-8 bytes even when codepoints <= 256"
+    );
+
+    // 257 ASCII codepoints fails JSON Schema maxLength directly:
+    let mut too_many_chars = utf8_args;
+    too_many_chars.insert("object_id".into(), json!("a".repeat(257)));
+    assert!(validate_against_schema(model_input_schema, &Value::Object(too_many_chars)).is_err());
+
+    // 70 two-byte chars (140 UTF-8 bytes > 128) fails RequestId UTF-8 byte limit:
+    assert!(matches!(
+        RequestId::String("ż".repeat(70)).validate(),
+        Err(WireError::InvalidRequestId(_))
+    ));
+}
+
+#[tokio::test]
+async fn cursor_ttl_boundary_eviction_and_concurrent_revocation() {
+    let store = Arc::new(ListCursorStore::new(
+        Duration::from_secs(60),
+        MAX_CURSORS_PER_GRANT,
+    ));
+    let grant = full_grant("grant-evict", 1);
+    let now = Instant::now();
+    let rpc_id = json!("evict-1");
+    let page_budget = 16 * 1024;
+
+    // Issue 33 cursors -> cap is 32, so the 1st is evicted and 2nd..33rd remain valid.
+    let mut handles = Vec::new();
+    for _ in 0..(MAX_CURSORS_PER_GRANT + 1) {
+        let (_page, next) = store
+            .paginate_for_grant(&grant, &rpc_id, None, page_budget, now)
+            .expect("paginate");
+        handles.push(next.expect("cursor issued"));
+    }
+    assert_eq!(store.len_for_grant(grant.grant_id.as_str()), MAX_CURSORS_PER_GRANT);
+    assert!(
+        store
+            .paginate_for_grant(&grant, &rpc_id, Some(&handles[0]), page_budget, now)
+            .is_err(),
+        "1st cursor must be evicted once 33rd cursor is issued"
+    );
+    assert!(
+        store
+            .paginate_for_grant(&grant, &rpc_id, Some(&handles[1]), page_budget, now)
+            .is_ok(),
+        "2nd cursor must still be retained"
+    );
+    assert!(
+        store
+            .paginate_for_grant(
+                &grant,
+                &rpc_id,
+                Some(handles.last().unwrap()),
+                page_budget,
+                now
+            )
+            .is_ok(),
+        "33rd cursor must be valid"
+    );
+
+    // Concurrent grant revocation leaves zero cursors and rejects all handles.
+    let mut join_set = tokio::task::JoinSet::new();
+    for idx in 0..8 {
+        let s = Arc::clone(&store);
+        let g = grant.clone();
+        let h = handles[handles.len() - 1 - idx].clone();
+        join_set.spawn(async move {
+            for _ in 0..20 {
+                let _ = s.paginate_for_grant(&g, &json!("conc"), Some(&h), 16 * 1024, now);
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    let revoker_store = Arc::clone(&store);
+    let gid = grant.grant_id.as_str().to_owned();
+    let revoker = tokio::spawn(async move {
+        for _ in 0..5 {
+            revoker_store.revoke_grant(&gid);
+            tokio::task::yield_now().await;
+        }
+    });
+    while join_set.join_next().await.is_some() {}
+    revoker.await.expect("revoker completed");
+    store.revoke_grant(grant.grant_id.as_str());
+    assert_eq!(store.len_for_grant(grant.grant_id.as_str()), 0);
+    assert!(store
+        .paginate_for_grant(
+            &grant,
+            &rpc_id,
+            Some(handles.last().unwrap()),
+            page_budget,
+            now
+        )
+        .is_err());
 }

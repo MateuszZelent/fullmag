@@ -1,5 +1,6 @@
 //! Wire serialization, dual `structuredContent` + `TextContent` encoding,
-//! closed JSON Schema 2020-12 validation, and 64 KiB total UTF-8 wire budget.
+//! semantic observation validation (R08), closed JSON Schema 2020-12 validation,
+//! and exact `rmcp 3.17.1` 64 KiB total UTF-8 wire budget (B05).
 
 use crate::errors::{domain_error_envelope, WireError, WireErrorEnvelope};
 use crate::limits::{
@@ -9,10 +10,11 @@ use crate::limits::{
 use fullmag_application::agent_control::{
     validate_cursor_handle, validate_domain_id, validate_sha256_hex, Availability, DecimalU64,
     LiveRef, Observation, ObservationData, ObservationSource, QuantityValueStatus, ReadError,
-    WarningCode,
+    StageStopReasonCode, WarningCode,
 };
+use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 /// JSON-RPC 2.0 request identifier used for exact wire byte-budget accounting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,7 +28,7 @@ impl RequestId {
         if let Self::String(s) = self {
             if s.is_empty() || s.len() > MAX_RPC_ID_BYTES {
                 return Err(WireError::InvalidRequestId(format!(
-                    "string JSON-RPC id length {} outside 1..={MAX_RPC_ID_BYTES}",
+                    "string JSON-RPC id UTF-8 byte length {} outside 1..={MAX_RPC_ID_BYTES}",
                     s.len()
                 )));
             }
@@ -83,9 +85,64 @@ struct WireSuccessEnvelope<'a> {
     next_cursor: &'a Option<String>,
 }
 
-/// Encode an `Observation` into a bounded `WireReply`, enforcing invariants,
-/// non-finite rejection, domain-ID bounds, and the 64 KiB total JSON-RPC UTF-8 budget
-/// including the escaped `TextContent` copy and `RequestId`.
+#[derive(Serialize)]
+struct RmcpCallToolJsonRpcEnvelope<'a> {
+    jsonrpc: &'static str,
+    id: Value,
+    result: &'a CallToolResult,
+}
+
+/// Construct the exact `rmcp 3.17.1` `CallToolResult` payload shared by both
+/// wire-budget measurement and `RmcpToolAdapter::call_tool`.
+pub(crate) fn build_rmcp_call_tool_result(
+    text_json: String,
+    structured_content: Value,
+    is_error: bool,
+) -> CallToolResult {
+    let mut result = if is_error {
+        CallToolResult::error(vec![ContentBlock::text(text_json)])
+    } else {
+        CallToolResult::success(vec![ContentBlock::text(text_json)])
+    };
+    result.structured_content = Some(structured_content);
+    result.is_error = Some(is_error);
+    result
+}
+
+/// Construct the exact `rmcp 3.17.1` `CallToolResponse::Complete` wrapper.
+pub(crate) fn build_rmcp_call_tool_response(
+    text_json: String,
+    structured_content: Value,
+    is_error: bool,
+) -> CallToolResponse {
+    CallToolResponse::Complete(build_rmcp_call_tool_result(
+        text_json,
+        structured_content,
+        is_error,
+    ))
+}
+
+/// Serialize a `CallToolResult` inside the exact JSON-RPC 2.0 response frame
+/// emitted by `rmcp 3.17.1`.
+pub(crate) fn serialize_rmcp_call_tool_jsonrpc(
+    id: &RequestId,
+    text_json: String,
+    structured_content: Value,
+    is_error: bool,
+) -> Result<Vec<u8>, WireError> {
+    id.validate()?;
+    let result = build_rmcp_call_tool_result(text_json, structured_content, is_error);
+    let envelope = RmcpCallToolJsonRpcEnvelope {
+        jsonrpc: "2.0",
+        id: id.to_json_value(),
+        result: &result,
+    };
+    serde_json::to_vec(&envelope).map_err(|e| WireError::SerializationFailed(e.to_string()))
+}
+
+/// Encode an `Observation` into a bounded `WireReply`, enforcing semantic invariants,
+/// non-finite rejection, domain-ID UTF-8 byte bounds, and the 64 KiB total `rmcp`
+/// JSON-RPC UTF-8 wire budget including the escaped `TextContent` copy and `RequestId`.
 pub fn encode_result(
     id: RequestId,
     request_id: &str,
@@ -109,8 +166,8 @@ pub fn encode_result(
         next_cursor: &data.next_cursor,
     };
 
-    let structured_content =
-        serde_json::to_value(&envelope).map_err(|e| WireError::SerializationFailed(e.to_string()))?;
+    let structured_content = serde_json::to_value(&envelope)
+        .map_err(|e| WireError::SerializationFailed(e.to_string()))?;
     let text_json = serde_json::to_string(&structured_content)
         .map_err(|e| WireError::SerializationFailed(e.to_string()))?;
 
@@ -139,8 +196,8 @@ pub fn encode_error(
 ) -> Result<WireReply, WireError> {
     id.validate()?;
     let envelope = domain_error_envelope(request_id, error)?;
-    let structured_content =
-        serde_json::to_value(&envelope).map_err(|e| WireError::SerializationFailed(e.to_string()))?;
+    let structured_content = serde_json::to_value(&envelope)
+        .map_err(|e| WireError::SerializationFailed(e.to_string()))?;
     let text_json = serde_json::to_string(&structured_content)
         .map_err(|e| WireError::SerializationFailed(e.to_string()))?;
 
@@ -161,34 +218,22 @@ pub fn encode_error(
     })
 }
 
-/// Compute the exact serialized UTF-8 byte length of the complete JSON-RPC 2.0
-/// `tools/call` response envelope including `id`, `structuredContent`, escaped
-/// `TextContent`, `isError`, and `resultType`.
+/// Compute the exact serialized UTF-8 byte length of the complete `rmcp 3.17.1`
+/// JSON-RPC 2.0 `tools/call` response envelope including `id`, `structuredContent`,
+/// escaped `TextContent`, `isError`, and SDK `resultType`.
 pub fn measure_call_tool_wire_bytes(
     id: &RequestId,
     text_json: &str,
     structured_content: &Value,
     is_error: bool,
 ) -> Result<usize, WireError> {
-    id.validate()?;
-    let wire_envelope = json!({
-        "jsonrpc": "2.0",
-        "id": id.to_json_value(),
-        "result": {
-            "content": [
-                {
-                    "type": "text",
-                    "text": text_json
-                }
-            ],
-            "structuredContent": structured_content,
-            "isError": is_error,
-            "resultType": "complete"
-        }
-    });
-    serde_json::to_vec(&wire_envelope)
-        .map(|bytes| bytes.len())
-        .map_err(|e| WireError::SerializationFailed(e.to_string()))
+    let bytes = serialize_rmcp_call_tool_jsonrpc(
+        id,
+        text_json.to_owned(),
+        structured_content.clone(),
+        is_error,
+    )?;
+    Ok(bytes.len())
 }
 
 fn validate_observation(obs: &Observation) -> Result<(), WireError> {
@@ -223,7 +268,7 @@ fn validate_observation(obs: &Observation) -> Result<(), WireError> {
     }
 
     if let Some(ref payload) = obs.data {
-        validate_observation_data(payload)?;
+        validate_observation_data(obs, payload)?;
     }
 
     Ok(())
@@ -233,7 +278,7 @@ fn validate_id(val: &str, field: &'static str) -> Result<(), WireError> {
     validate_domain_id(val, field).map_err(|e| WireError::InvalidDomainIdentifier(e.to_string()))
 }
 
-fn validate_observation_data(data: &ObservationData) -> Result<(), WireError> {
+fn validate_observation_data(obs: &Observation, data: &ObservationData) -> Result<(), WireError> {
     match data {
         ObservationData::Session(s) => {
             validate_id(&s.session_status, "session_status")?;
@@ -282,8 +327,16 @@ fn validate_observation_data(data: &ObservationData) -> Result<(), WireError> {
                 if let Some(ref mat) = obj.material_ref {
                     validate_id(&mat.material_id, "material_id")?;
                     validate_id(&mat.material_class, "material_class")?;
-                    for param in mat.si_parameters.values() {
+                    for (param_key, param) in &mat.si_parameters {
                         validate_id(&param.unit, "si_parameter.unit")?;
+                        if param.unit != param_key.unit() {
+                            return Err(WireError::InvalidObservationState(format!(
+                                "material parameter {:?} unit {:?} must be {:?}",
+                                param_key,
+                                param.unit,
+                                param_key.unit()
+                            )));
+                        }
                     }
                 }
                 for module in &obj.physics_modules {
@@ -294,6 +347,20 @@ fn validate_observation_data(data: &ObservationData) -> Result<(), WireError> {
         ObservationData::Script(sc) => {
             sc.validate()
                 .map_err(|e| WireError::InvalidDomainIdentifier(e.to_string()))?;
+            // R08: Available/Partial ScriptMetadata MUST have non-null ref.script_revision
+            // matching data.script_revision and matching current_scene_revision.
+            if obs.ref_pin.script_revision != Some(sc.script_revision) {
+                return Err(WireError::InvalidObservationState(format!(
+                    "script observation ref.script_revision ({:?}) must match data.script_revision ({})",
+                    obs.ref_pin.script_revision, sc.script_revision
+                )));
+            }
+            if obs.ref_pin.scene_revision != sc.current_scene_revision {
+                return Err(WireError::InvalidObservationState(format!(
+                    "script observation ref.scene_revision ({:?}) must match data.current_scene_revision ({:?})",
+                    obs.ref_pin.scene_revision, sc.current_scene_revision
+                )));
+            }
         }
         ObservationData::Execution(ex) => {
             if let Some(ref tier) = ex.authored {
@@ -301,37 +368,92 @@ fn validate_observation_data(data: &ObservationData) -> Result<(), WireError> {
                 validate_id(&tier.discretization, "authored.discretization")?;
                 validate_id(&tier.device, "authored.device")?;
                 validate_id(&tier.precision, "authored.precision")?;
-                validate_id(&tier.mode, "authored.mode")?;
+                if let Some(ref src) = tier.intent_source {
+                    validate_id(src, "authored.intent_source")?;
+                }
             }
             if let Some(ref tier) = ex.requested {
                 validate_id(&tier.backend, "requested.backend")?;
                 validate_id(&tier.discretization, "requested.discretization")?;
                 validate_id(&tier.device, "requested.device")?;
                 validate_id(&tier.precision, "requested.precision")?;
-                validate_id(&tier.mode, "requested.mode")?;
             }
             if let Some(ref tier) = ex.resolved {
                 validate_id(&tier.backend, "resolved.backend")?;
                 validate_id(&tier.discretization, "resolved.discretization")?;
                 validate_id(&tier.device, "resolved.device")?;
                 validate_id(&tier.precision, "resolved.precision")?;
-                validate_id(&tier.mode, "resolved.mode")?;
+                if let Some(ref rf) = tier.runtime_family {
+                    validate_id(rf, "resolved.runtime_family")?;
+                }
+                if let Some(ref eid) = tier.engine_id {
+                    validate_id(eid, "resolved.engine_id")?;
+                }
+                if let Some(ref wk) = tier.worker_kind {
+                    validate_id(wk, "resolved.worker_kind")?;
+                }
             }
             if let Some(ref tier) = ex.executed {
                 validate_id(&tier.backend, "executed.backend")?;
                 validate_id(&tier.discretization, "executed.discretization")?;
                 validate_id(&tier.device, "executed.device")?;
                 validate_id(&tier.precision, "executed.precision")?;
-                validate_id(&tier.mode, "executed.mode")?;
                 validate_id(&tier.attempt_id, "executed.attempt_id")?;
+                if let Some(ref dev_id) = tier.device_identity {
+                    validate_id(dev_id, "executed.device_identity")?;
+                }
+                // R08: executed proof requires attempt_bound_proof=true, solve_started_proof=true,
+                // and exact match with ref.attempt_id.
+                if !ex.evidence.attempt_bound_proof {
+                    return Err(WireError::InvalidObservationState(
+                        "executed execution tier requires evidence.attempt_bound_proof=true".into(),
+                    ));
+                }
+                if !ex.evidence.solve_started_proof {
+                    return Err(WireError::InvalidObservationState(
+                        "executed execution tier requires evidence.solve_started_proof=true".into(),
+                    ));
+                }
+                if obs.ref_pin.attempt_id.as_deref() != Some(tier.attempt_id.as_str()) {
+                    return Err(WireError::InvalidObservationState(format!(
+                        "executed.attempt_id ({:?}) must match ref.attempt_id ({:?})",
+                        tier.attempt_id, obs.ref_pin.attempt_id
+                    )));
+                }
             }
             validate_id(&ex.evidence.worker_lifecycle_state, "worker_lifecycle_state")?;
+            if let Some(ref src) = ex.evidence.proof_source {
+                validate_id(src, "evidence.proof_source")?;
+            }
+            if let Some(ref fb) = ex.fallback {
+                validate_id(&fb.original_engine, "fallback.original_engine")?;
+                validate_id(&fb.fallback_engine, "fallback.fallback_engine")?;
+                validate_id(&fb.reason_code, "fallback.reason_code")?;
+            }
+            if let Some(ref eref) = ex.qualification.evidence_ref {
+                validate_id(eref, "qualification.evidence_ref")?;
+            }
         }
         ObservationData::SolverStatus(st) => {
             validate_id(&st.stage_id, "stage_id")?;
             validate_id(&st.status, "status")?;
             if let Some(ref kind) = st.stage_kind {
                 validate_id(kind, "stage_kind")?;
+            }
+            // R08: limit / cancellation / error stop reasons can NEVER claim converged=true.
+            if matches!(
+                st.reason,
+                Some(
+                    StageStopReasonCode::MaxSteps
+                        | StageStopReasonCode::UserCancelled
+                        | StageStopReasonCode::BackendError
+                )
+            ) && st.converged
+            {
+                return Err(WireError::InvalidObservationState(format!(
+                    "stop reason {:?} cannot report converged=true",
+                    st.reason
+                )));
             }
             if let Some(ref metric) = st.metric {
                 metric
@@ -392,18 +514,24 @@ fn validate_observation_data(data: &ObservationData) -> Result<(), WireError> {
             if let Some(ref sid) = res.stage_id {
                 validate_id(sid, "results.stage_id")?;
             }
-            if let Some(ref obs) = res.latest_scalar {
-                validate_id(&obs.run_id, "latest_scalar.run_id")?;
-                if let Some(ref aid) = obs.attempt_id {
-                    validate_id(aid, "latest_scalar.attempt_id")?;
-                }
-                if obs.quantities.len() > MAX_RESULT_SCALARS {
+            if let Some(ref scalar) = res.latest_scalar {
+                validate_id(&scalar.run_id, "latest_scalar.run_id")?;
+                if obs.ref_pin.run_id.as_deref() != Some(scalar.run_id.as_str()) {
                     return Err(WireError::InvalidObservationState(format!(
-                        "latest_scalar quantities {} exceeds {MAX_RESULT_SCALARS}",
-                        obs.quantities.len()
+                        "latest_scalar.run_id ({:?}) must match ref.run_id ({:?})",
+                        scalar.run_id, obs.ref_pin.run_id
                     )));
                 }
-                for q in &obs.quantities {
+                if let Some(ref aid) = scalar.attempt_id {
+                    validate_id(aid, "latest_scalar.attempt_id")?;
+                }
+                if scalar.quantities.len() > MAX_RESULT_SCALARS {
+                    return Err(WireError::InvalidObservationState(format!(
+                        "latest_scalar quantities {} exceeds {MAX_RESULT_SCALARS}",
+                        scalar.quantities.len()
+                    )));
+                }
+                for q in &scalar.quantities {
                     validate_id(&q.quantity_id, "quantity_id")?;
                     validate_id(&q.unit, "quantity.unit")?;
                     match q.status {
@@ -483,7 +611,9 @@ fn validate_node(
 
     if let Some(expected_const) = obj.get("const") {
         if instance != expected_const {
-            return Err(format!("{path}: expected const {expected_const}, got {instance}"));
+            return Err(format!(
+                "{path}: expected const {expected_const}, got {instance}"
+            ));
         }
     }
 
@@ -552,20 +682,29 @@ fn validate_node(
 
     match instance {
         Value::String(s) => {
+            // Per JSON Schema 2020-12 §6.3.1 / §6.3.2, minLength and maxLength count
+            // Unicode scalar values (codepoints). UTF-8 byte-length bounds are enforced
+            // separately in `validate_domain_id` and `RequestId::validate` (R08).
+            let char_count = s.chars().count() as u64;
             if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64) {
-                if (s.chars().count() as u64) < min_len {
-                    return Err(format!("{path}: string shorter than minLength {min_len}"));
+                if char_count < min_len {
+                    return Err(format!(
+                        "{path}: string codepoint length {char_count} < minLength {min_len}"
+                    ));
                 }
             }
             if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64) {
-                // Enforce both Unicode char count and UTF-8 byte cap for strict wire bounds.
-                if (s.len() as u64) > max_len {
-                    return Err(format!("{path}: string exceeds maxLength {max_len} bytes"));
+                if char_count > max_len {
+                    return Err(format!(
+                        "{path}: string codepoint length {char_count} > maxLength {max_len}"
+                    ));
                 }
             }
             if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
                 if !matches_known_pattern(pattern, s)? {
-                    return Err(format!("{path}: string {s:?} does not match pattern {pattern}"));
+                    return Err(format!(
+                        "{path}: string {s:?} does not match pattern {pattern}"
+                    ));
                 }
             }
         }
@@ -590,12 +729,18 @@ fn validate_node(
         Value::Array(arr) => {
             if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) < min_items {
-                    return Err(format!("{path}: array length {} < minItems {min_items}", arr.len()));
+                    return Err(format!(
+                        "{path}: array length {} < minItems {min_items}",
+                        arr.len()
+                    ));
                 }
             }
             if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) > max_items {
-                    return Err(format!("{path}: array length {} > maxItems {max_items}", arr.len()));
+                    return Err(format!(
+                        "{path}: array length {} > maxItems {max_items}",
+                        arr.len()
+                    ));
                 }
             }
             if let Some(items_schema) = obj.get("items") {
@@ -656,10 +801,7 @@ fn matches_json_type(type_val: &Value, instance: &Value) -> bool {
         "array" => instance.is_array(),
         "object" => instance.is_object(),
         "number" => instance.is_number(),
-        "integer" => instance
-            .as_i64()
-            .is_some()
-            || instance.as_u64().is_some(),
+        "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
         _ => false,
     };
     match type_val {
@@ -679,9 +821,11 @@ fn matches_known_pattern(pattern: &str, value: &str) -> Result<bool, String> {
             Ok(!b.is_empty()
                 && b.len() <= 64
                 && b[0].is_ascii_lowercase()
-                && b[1..]
-                    .iter()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')))
+                && b[1..].iter().all(|c| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, b'_' | b'.' | b'-')
+                }))
         }
         other => Err(format!("unregistered schema regex pattern: {other}")),
     }

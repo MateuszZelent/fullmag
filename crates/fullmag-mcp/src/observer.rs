@@ -1,16 +1,22 @@
 //! Adapter bridging `Arc<dyn Observer>` to `ToolService` for P02 and P08.
 
-use crate::catalog::{parse_tool_query, ListCursorStore};
+use crate::catalog::parse_tool_query;
 use crate::errors::WireError;
 use crate::limits::{CURSOR_TTL_SECS, MAX_CURSORS_PER_GRANT, MAX_RESPONSE_WIRE_BYTES};
+use crate::pagination::ListCursorStore;
 use crate::transport::{
     ToolCallContext, ToolCallReply, ToolListPage, ToolService, ToolServiceError, ToolServiceFuture,
+    MCP_PROTOCOL_VERSION_2025_11_25,
 };
 use crate::wire::{encode_error, encode_result, RequestId};
 use fullmag_application::agent_control::{Observer, ObserverPermission, ReadContext, ReadError};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Headroom reserved for legacy `2025-11-25` Streamable HTTP SSE framing
+/// (`id: ...\ndata: ...\n\n`) so paginated `tools/list` never exceeds 64 KiB on the wire.
+const LEGACY_SSE_FRAMING_RESERVE_BYTES: usize = 128;
 
 /// `ToolService` implementation backed by a transport-neutral `Observer`.
 pub struct ObserverToolService {
@@ -58,11 +64,16 @@ impl ToolService for ObserverToolService {
             }
 
             let grant = read_ctx.grant_view();
+            let effective_budget = if ctx.protocol_version == MCP_PROTOCOL_VERSION_2025_11_25 {
+                MAX_RESPONSE_WIRE_BYTES.saturating_sub(LEGACY_SSE_FRAMING_RESERVE_BYTES)
+            } else {
+                MAX_RESPONSE_WIRE_BYTES
+            };
             let (tools, next_cursor) = cursors.paginate_for_grant(
                 &grant,
                 &ctx.rpc_request_id,
                 cursor.as_deref(),
-                MAX_RESPONSE_WIRE_BYTES,
+                effective_budget,
                 Instant::now(),
             )?;
 
@@ -93,11 +104,18 @@ impl ToolService for ObserverToolService {
             let grant = read_ctx.grant_view();
             let query = parse_tool_query(&grant, &name, &arguments)?;
             let expected_tool_name = query.tool_name();
+            let expected_source = query.expected_source();
             let request_id = read_ctx.request_id.clone();
             let grant_id_str = read_ctx.grant_id.as_str().to_owned();
 
             match observer.read(read_ctx, query).await {
                 Ok(observation) => {
+                    if observation.source != expected_source {
+                        return Err(ToolServiceError::Internal(format!(
+                            "observer returned source {:?} for {} (expected {:?})",
+                            observation.source, expected_tool_name, expected_source
+                        )));
+                    }
                     if let Some(ref payload) = observation.data {
                         if payload.expected_tool_name() != expected_tool_name {
                             return Err(ToolServiceError::Internal(format!(

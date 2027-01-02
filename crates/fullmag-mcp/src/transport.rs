@@ -3,18 +3,33 @@
 //! Wraps the pinned official `rmcp` SDK (`=3.17.1`) in a thin `tower_service::Service`
 //! adapter (`McpService`) compatible with Axum 0.7 (`http 1.x`, `http-body 1.x`,
 //! `tower-service 0.3`) without duplicating the application HTTP stack or migrating Axum.
+//!
+//! Enforces:
+//! - 32 KiB streaming request body limit (no compression) before parsing;
+//! - Pre-dispatch protocol/header validation via [`crate::protocol`];
+//! - HTTP `401 Unauthorized` / `403 Forbidden` mapping for `ToolServiceError::{Unauthorized,Forbidden}`;
+//! - Hard 64 KiB (`65 536 B`) UTF-8 output limit on the ACTUAL HTTP response body
+//!   emitted by `rmcp 3.17.1` before releasing the first byte to the client (B05).
 
+use crate::pagination::build_rmcp_list_tools_result;
+use crate::protocol::{
+    validate_request, ProtocolRejection, ValidatedRequest, HEADER_MCP_NAME,
+    HEADER_MCP_PROTOCOL_VERSION, HEADER_MCP_SESSION_ID,
+};
+use crate::wire::{
+    build_rmcp_call_tool_response, encode_error, serialize_rmcp_call_tool_jsonrpc, RequestId,
+};
 use bytes::Bytes;
-use http::{header, HeaderMap, Method, Request, Response, StatusCode};
+use fullmag_application::agent_control::{ReadContext, ReadError};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode, ErrorData,
-    Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, ErrorCode, ErrorData, Implementation,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -29,7 +44,7 @@ use std::convert::Infallible;
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tower_service::Service;
 
@@ -53,12 +68,6 @@ pub const JSONRPC_HEADER_MISMATCH_CODE: i32 = -32020;
 
 /// JSON-RPC protocol error code for unsupported MCP protocol versions.
 pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE: i32 = -32022;
-
-const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
-const HEADER_MCP_METHOD: &str = "mcp-method";
-const HEADER_MCP_NAME: &str = "mcp-name";
-const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
-const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 
 /// Concrete boxed HTTP response body emitted by `McpService`.
 pub type McpBody = BoxBody<Bytes, Infallible>;
@@ -85,7 +94,7 @@ impl WireProfile {
         }
     }
 
-    fn supported_version_strings(self) -> Vec<&'static str> {
+    pub(crate) fn supported_version_strings(self) -> Vec<&'static str> {
         match self {
             Self::Modern2026 => vec![MCP_PROTOCOL_VERSION_2026_07_28],
             Self::Dual2026AndLegacy2025 => vec![
@@ -185,6 +194,36 @@ pub trait ToolService: Send + Sync + 'static {
     ) -> ToolServiceFuture<'a, ToolCallReply>;
 }
 
+/// Per-request sideband slot allowing `RmcpToolAdapter` to surface HTTP
+/// `401 Unauthorized` and `403 Forbidden` rejections cleanly across `rmcp`'s
+/// `ServerHandler` boundary without leaking data or JSON-RPC 200 status codes.
+#[derive(Clone, Debug)]
+enum HttpRejection {
+    Unauthorized,
+    Forbidden,
+}
+
+#[derive(Clone, Default)]
+struct HttpRejectionSlot(Arc<Mutex<Option<HttpRejection>>>);
+
+impl HttpRejectionSlot {
+    fn record(&self, rejection: HttpRejection) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(rejection);
+    }
+
+    fn take(&self) -> Option<HttpRejection> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    }
+}
+
 /// Cloneable adapter bridging `Arc<dyn ToolService>` to `rmcp::ServerHandler`.
 #[derive(Clone)]
 struct RmcpToolAdapter {
@@ -193,7 +232,10 @@ struct RmcpToolAdapter {
 }
 
 impl RmcpToolAdapter {
-    fn extract_call_context(&self, context: &RequestContext<RoleServer>) -> ToolCallContext {
+    fn extract_call_context(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> (ToolCallContext, Option<HttpRejectionSlot>) {
         let rpc_request_id = serde_json::to_value(&context.id).unwrap_or(Value::Null);
         let parts = context.extensions.get::<http::request::Parts>();
         let protocol_version = parts
@@ -214,11 +256,17 @@ impl RmcpToolAdapter {
             .and_then(|p| p.extensions.get::<Arc<http::Extensions>>())
             .cloned()
             .unwrap_or_else(|| Arc::new(http::Extensions::new()));
-        ToolCallContext {
-            protocol_version,
-            rpc_request_id,
-            extensions,
-        }
+        let rejection_slot = parts
+            .and_then(|p| p.extensions.get::<HttpRejectionSlot>())
+            .cloned();
+        (
+            ToolCallContext {
+                protocol_version,
+                rpc_request_id,
+                extensions,
+            },
+            rejection_slot,
+        )
     }
 }
 
@@ -282,7 +330,7 @@ impl ServerHandler for RmcpToolAdapter {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        let ctx = self.extract_call_context(&context);
+        let (ctx, rejection_slot) = self.extract_call_context(&context);
         let ct = context.ct.clone();
         let cursor = request.and_then(|params| params.cursor);
         let service = Arc::clone(&self.service);
@@ -296,12 +344,11 @@ impl ServerHandler for RmcpToolAdapter {
                         None,
                     ));
                 }
-                res = service.list_tools(ctx, cursor) => res.map_err(map_tool_service_error)?,
+                res = service.list_tools(ctx, cursor) => {
+                    res.map_err(|err| map_tool_service_error(err, rejection_slot.as_ref()))?
+                }
             };
-            let tools: Vec<Tool> = page.tools.into_iter().map(descriptor_to_rmcp_tool).collect();
-            let mut result = ListToolsResult::with_all_items(tools);
-            result.next_cursor = page.next_cursor;
-            Ok(result)
+            Ok(build_rmcp_list_tools_result(page.tools, page.next_cursor))
         }
     }
 
@@ -310,7 +357,7 @@ impl ServerHandler for RmcpToolAdapter {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let ctx = self.extract_call_context(&context);
+        let (ctx, rejection_slot) = self.extract_call_context(&context);
         let ct = context.ct.clone();
         let service = Arc::clone(&self.service);
         let name = request.name.into_owned();
@@ -325,35 +372,23 @@ impl ServerHandler for RmcpToolAdapter {
                         None,
                     ));
                 }
-                res = service.call_tool(ctx, name, arguments) => res.map_err(map_tool_service_error)?,
+                res = service.call_tool(ctx, name, arguments) => {
+                    res.map_err(|err| map_tool_service_error(err, rejection_slot.as_ref()))?
+                }
             };
-            let mut result = if reply.is_error {
-                CallToolResult::error(vec![ContentBlock::text(reply.text_json)])
-            } else {
-                CallToolResult::success(vec![ContentBlock::text(reply.text_json)])
-            };
-            result.structured_content = Some(reply.structured_content);
-            result.is_error = Some(reply.is_error);
-            Ok(CallToolResponse::Complete(result))
+            Ok(build_rmcp_call_tool_response(
+                reply.text_json,
+                reply.structured_content,
+                reply.is_error,
+            ))
         }
     }
 }
 
-fn descriptor_to_rmcp_tool(desc: ToolDescriptor) -> Tool {
-    let mut tool = Tool::new(desc.name, desc.description, Arc::new(desc.input_schema));
-    tool.title = desc.title;
-    tool.output_schema = desc.output_schema.map(Arc::new);
-    tool.annotations = Some(ToolAnnotations::from_raw(
-        None,
-        Some(desc.read_only_hint),
-        Some(desc.destructive_hint),
-        Some(desc.idempotent_hint),
-        Some(desc.open_world_hint),
-    ));
-    tool
-}
-
-fn map_tool_service_error(err: ToolServiceError) -> ErrorData {
+fn map_tool_service_error(
+    err: ToolServiceError,
+    rejection_slot: Option<&HttpRejectionSlot>,
+) -> ErrorData {
     match err {
         ToolServiceError::InvalidParams(msg) => ErrorData::new(ErrorCode::INVALID_PARAMS, msg, None),
         ToolServiceError::ToolNotFound(name) => ErrorData::new(
@@ -362,9 +397,17 @@ fn map_tool_service_error(err: ToolServiceError) -> ErrorData {
             None,
         ),
         ToolServiceError::Unauthorized(msg) => {
+            if let Some(slot) = rejection_slot {
+                slot.record(HttpRejection::Unauthorized);
+            }
             ErrorData::new(ErrorCode::INVALID_REQUEST, msg, None)
         }
-        ToolServiceError::Forbidden(msg) => ErrorData::new(ErrorCode::INVALID_REQUEST, msg, None),
+        ToolServiceError::Forbidden(msg) => {
+            if let Some(slot) = rejection_slot {
+                slot.record(HttpRejection::Forbidden);
+            }
+            ErrorData::new(ErrorCode::INVALID_REQUEST, msg, None)
+        }
         ToolServiceError::Internal(msg) => ErrorData::new(ErrorCode::INTERNAL_ERROR, msg, None),
     }
 }
@@ -498,7 +541,7 @@ where
                 }
             };
 
-            // 6. Parse single JSON-RPC 2.0 object and validate headers BEFORE dispatch.
+            // 6. Parse single JSON-RPC 2.0 object and validate headers/protocol BEFORE dispatch.
             let parsed: Value = match serde_json::from_slice(&raw_bytes) {
                 Ok(value) => value,
                 Err(_) => {
@@ -512,19 +555,33 @@ where
                 }
             };
 
-            if let Err(rejection) = prevalidate_jsonrpc_and_headers(profile, &parts.headers, &parsed)
-            {
-                return Ok(rejection);
+            let validated = match validate_request(profile, &parts.headers, &parsed) {
+                Ok(valid) => valid,
+                Err(rejection) => return Ok(protocol_rejection_response(rejection)),
+            };
+
+            // If Mcp-Name matched via strict percent-decoding of a plain ASCII name,
+            // forward the validated canonical ASCII value so rmcp's internal header
+            // check agrees cleanly with our pre-dispatch validator.
+            if let Some(ref canonical_name) = validated.normalized_ascii_mcp_name {
+                if let Ok(header_val) = HeaderValue::from_str(canonical_name) {
+                    parts
+                        .headers
+                        .insert(HeaderName::from_static(HEADER_MCP_NAME), header_val);
+                }
             }
 
-            // 7. Lift upstream extensions into Arc<http::Extensions> so RmcpToolAdapter
-            //    can forward them into ToolCallContext without cloning http::request::Parts.
-            let existing_extensions = std::mem::take(&mut parts.extensions);
-            parts.extensions.insert(Arc::new(existing_extensions));
+            // 7. Lift upstream extensions into Arc<http::Extensions> + attach per-request
+            //    HTTP rejection slot so ToolServiceError::{Unauthorized,Forbidden} surface
+            //    as HTTP 401/403 with zero data.
+            let upstream_extensions = Arc::new(std::mem::take(&mut parts.extensions));
+            let rejection_slot = HttpRejectionSlot::default();
+            parts.extensions.insert(Arc::clone(&upstream_extensions));
+            parts.extensions.insert(rejection_slot.clone());
 
             let reconstructed = Request::from_parts(parts, Full::new(raw_bytes));
 
-            let mut response = match inner {
+            let response = match inner {
                 InnerStreamable::Modern2026(mut svc) => svc
                     .call(reconstructed)
                     .await
@@ -535,18 +592,47 @@ where
                     .expect("StreamableHttpService error is Infallible"),
             };
 
-            // Always mark user/grant-dependent MCP responses as non-cacheable.
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-
-            // In Modern2026 stateless mode, never emit a stateful transport session header.
-            if profile == WireProfile::Modern2026 {
-                response.headers_mut().remove(HEADER_MCP_SESSION_ID);
+            // 8. Surface explicit HTTP 401/403 rejections from ToolService fail-closed
+            //    with zero body data (never downgrading to a 200 JSON-RPC error).
+            if let Some(http_rej) = rejection_slot.take() {
+                return Ok(match http_rej {
+                    HttpRejection::Unauthorized => unauthorized_http_response(),
+                    HttpRejection::Forbidden => forbidden_http_response(),
+                });
             }
 
-            Ok(response)
+            // 9. Hard 64 KiB (65 536 B) UTF-8 wire-budget enforcement on the ACTUAL
+            //    serialized HTTP response body emitted by rmcp BEFORE sending the first byte.
+            let (mut resp_parts, resp_body) = response.into_parts();
+            resp_parts.headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            if profile == WireProfile::Modern2026 {
+                resp_parts.headers.remove(HEADER_MCP_SESSION_ID);
+            }
+
+            match read_bounded_body(resp_body, MAX_RESPONSE_WIRE_BYTES).await {
+                Ok(wire_bytes) => {
+                    resp_parts.headers.remove(header::TRANSFER_ENCODING);
+                    if let Ok(len_header) = HeaderValue::from_str(&wire_bytes.len().to_string()) {
+                        resp_parts.headers.insert(header::CONTENT_LENGTH, len_header);
+                    }
+                    let boxed = Full::new(wire_bytes).map_err(|never| match never {}).boxed();
+                    Ok(Response::from_parts(resp_parts, boxed))
+                }
+                Err(ReadBodyFailure::TooLarge) => Ok(response_wire_overflow_response(
+                    &validated,
+                    &upstream_extensions,
+                )),
+                Err(ReadBodyFailure::StreamError(msg)) => Ok(jsonrpc_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    validated.rpc_id,
+                    -32603,
+                    format!("failed to serialize MCP response: {msg}"),
+                    None,
+                )),
+            }
         })
     }
 }
@@ -613,356 +699,107 @@ fn parsed_content_length(headers: &HeaderMap) -> Option<usize> {
         .and_then(|s| s.trim().parse::<usize>().ok())
 }
 
-fn extract_single_header<'a>(
-    headers: &'a HeaderMap,
-    name: &'static str,
-) -> Result<Option<&'a str>, String> {
-    let mut iter = headers.get_all(name).iter();
-    let Some(first) = iter.next() else {
-        return Ok(None);
-    };
-    if iter.next().is_some() {
-        return Err(format!("duplicate {name} header"));
-    }
-    let value = first
-        .to_str()
-        .map_err(|_| format!("non-ASCII {name} header"))?
-        .trim();
-    if value.is_empty() {
-        return Err(format!("empty {name} header"));
-    }
-    Ok(Some(value))
+fn protocol_rejection_response(rejection: ProtocolRejection) -> Response<McpBody> {
+    jsonrpc_error_response(
+        rejection.status,
+        rejection.id,
+        rejection.code,
+        rejection.message,
+        rejection.data,
+    )
 }
 
-fn prevalidate_jsonrpc_and_headers(
-    profile: WireProfile,
-    headers: &HeaderMap,
-    parsed: &Value,
-) -> Result<(), Response<McpBody>> {
-    let Some(obj) = parsed.as_object() else {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-            -32600,
-            "Invalid Request: expected a single JSON-RPC object (batch requests are unsupported)",
-            None,
-        ));
-    };
-
-    let rpc_id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if let Some(id_str) = rpc_id.as_str() {
-        if id_str.len() > MAX_RPC_ID_BYTES {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                Value::Null,
-                -32600,
-                "Invalid Request: string JSON-RPC id exceeds 128 bytes",
-                None,
-            ));
-        }
-    } else if !(rpc_id.is_null() || rpc_id.is_i64() || rpc_id.is_u64()) {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-            -32600,
-            "Invalid Request: id must be a string, integer, or null",
-            None,
-        ));
-    }
-
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id,
-            -32600,
-            "Invalid Request: jsonrpc must be \"2.0\"",
-            None,
-        ));
-    }
-
-    let Some(body_method) = obj.get("method").and_then(Value::as_str) else {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id,
-            -32600,
-            "Invalid Request: missing string method",
-            None,
-        ));
-    };
-
-    let header_version = extract_single_header(headers, HEADER_MCP_PROTOCOL_VERSION).map_err(
-        |msg| {
-            jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id.clone(),
-                JSONRPC_HEADER_MISMATCH_CODE,
-                msg,
-                None,
-            )
-        },
-    )?;
-    let header_method = extract_single_header(headers, HEADER_MCP_METHOD).map_err(|msg| {
-        jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id.clone(),
-            JSONRPC_HEADER_MISMATCH_CODE,
-            msg,
-            None,
-        )
-    })?;
-    let header_name = extract_single_header(headers, HEADER_MCP_NAME).map_err(|msg| {
-        jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id.clone(),
-            JSONRPC_HEADER_MISMATCH_CODE,
-            msg,
-            None,
-        )
-    })?;
-
-    let meta_version = obj
-        .get("params")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("_meta"))
-        .and_then(Value::as_object)
-        .and_then(|m| m.get(META_PROTOCOL_VERSION_KEY))
-        .and_then(Value::as_str);
-
-    // Header vs _meta protocolVersion disagreement is ALWAYS a HeaderMismatch (-32020)
-    // and must never silently downgrade to a legacy era.
-    if let (Some(hv), Some(mv)) = (header_version, meta_version) {
-        if hv != mv {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id,
-                JSONRPC_HEADER_MISMATCH_CODE,
-                "HeaderMismatch: MCP-Protocol-Version header disagrees with _meta protocolVersion",
-                Some(json!({ "header": hv, "meta": mv })),
-            ));
-        }
-    }
-
-    match profile {
-        WireProfile::Modern2026 => {
-            if body_method == "initialize" || body_method == "notifications/initialized" {
-                let requested = obj
-                    .get("params")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(Value::as_str)
-                    .or(header_version)
-                    .or(meta_version)
-                    .unwrap_or("legacy-initialize");
-                return Err(jsonrpc_error_response(
-                    StatusCode::BAD_REQUEST,
-                    rpc_id,
-                    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-                    "Unsupported protocol version: legacy initialize handshake is disabled",
-                    Some(json!({
-                        "requested": requested,
-                        "supported": profile.supported_version_strings(),
-                    })),
-                ));
-            }
-            validate_modern_2026_headers(
-                profile,
-                &rpc_id,
-                body_method,
-                obj,
-                header_version,
-                meta_version,
-                header_method,
-                header_name,
-            )
-        }
-        WireProfile::Dual2026AndLegacy2025 => {
-            if body_method == "initialize" {
-                let requested = obj
-                    .get("params")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(Value::as_str);
-                return match requested {
-                    Some(MCP_PROTOCOL_VERSION_2025_11_25) => Ok(()),
-                    Some(other) => Err(jsonrpc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        rpc_id,
-                        JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-                        "Unsupported protocol version for initialize",
-                        Some(json!({
-                            "requested": other,
-                            "supported": profile.supported_version_strings(),
-                        })),
-                    )),
-                    None => Err(jsonrpc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        rpc_id,
-                        -32602,
-                        "Invalid params: initialize requires protocolVersion",
-                        None,
-                    )),
-                };
-            }
-
-            let effective_version = header_version.or(meta_version);
-            match effective_version {
-                Some(MCP_PROTOCOL_VERSION_2025_11_25) => {
-                    // Legacy 2025-11-25 requests do not carry 2026 routing headers.
-                    Ok(())
-                }
-                Some(MCP_PROTOCOL_VERSION_2026_07_28) => validate_modern_2026_headers(
-                    profile,
-                    &rpc_id,
-                    body_method,
-                    obj,
-                    header_version,
-                    meta_version,
-                    header_method,
-                    header_name,
-                ),
-                Some(other) => Err(jsonrpc_error_response(
-                    StatusCode::BAD_REQUEST,
-                    rpc_id,
-                    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-                    "Unsupported protocol version",
-                    Some(json!({
-                        "requested": other,
-                        "supported": profile.supported_version_strings(),
-                    })),
-                )),
-                None => {
-                    if headers.get(HEADER_MCP_SESSION_ID).is_some() {
-                        Ok(())
-                    } else {
-                        Err(jsonrpc_error_response(
-                            StatusCode::BAD_REQUEST,
-                            rpc_id,
-                            JSONRPC_HEADER_MISMATCH_CODE,
-                            "HeaderMismatch: missing MCP-Protocol-Version header",
-                            None,
-                        ))
+fn response_wire_overflow_response(
+    validated: &ValidatedRequest,
+    upstream_extensions: &http::Extensions,
+) -> Response<McpBody> {
+    // For observer tools/call, emit the schema-valid closed `result_too_large`
+    // error envelope (`isError: true`) inside an actual `rmcp` CallToolResponse.
+    if validated.method == "tools/call" {
+        if let Some(read_ctx) = upstream_extensions.get::<ReadContext>() {
+            if let Ok(rpc_id) = RequestId::from_json_value(&validated.rpc_id) {
+                if let Ok(err_wire) =
+                    encode_error(rpc_id.clone(), &read_ctx.request_id, &ReadError::ResultTooLarge)
+                {
+                    if let Ok(payload) = serialize_rmcp_call_tool_jsonrpc(
+                        &rpc_id,
+                        err_wire.text_json,
+                        err_wire.structured_content,
+                        true,
+                    ) {
+                        if payload.len() <= MAX_RESPONSE_WIRE_BYTES {
+                            let len = payload.len();
+                            let body = Full::new(Bytes::from(payload))
+                                .map_err(|never| match never {})
+                                .boxed();
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .header(header::CONTENT_LENGTH, len.to_string())
+                                .body(body)
+                                .expect("bounded overflow response must build");
+                        }
                     }
                 }
             }
         }
     }
+
+    // For tools/list, server/discover, or generic ToolService overflows, emit a
+    // valid, bounded JSON-RPC error response (never truncated JSON).
+    jsonrpc_error_response(
+        StatusCode::OK,
+        validated.rpc_id.clone(),
+        -32603,
+        "result_too_large: serialized response exceeds 65536 byte UTF-8 limit",
+        Some(json!({
+            "code": "result_too_large",
+            "max_bytes": MAX_RESPONSE_WIRE_BYTES,
+        })),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_modern_2026_headers(
-    profile: WireProfile,
-    rpc_id: &Value,
-    body_method: &str,
-    obj: &Map<String, Value>,
-    header_version: Option<&str>,
-    meta_version: Option<&str>,
-    header_method: Option<&str>,
-    header_name: Option<&str>,
-) -> Result<(), Response<McpBody>> {
-    let effective_version = header_version.or(meta_version);
-    match effective_version {
-        None => {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id.clone(),
-                JSONRPC_HEADER_MISMATCH_CODE,
-                "HeaderMismatch: missing MCP-Protocol-Version header",
-                None,
-            ));
-        }
-        Some(ver) if ver != MCP_PROTOCOL_VERSION_2026_07_28 => {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id.clone(),
-                JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-                "Unsupported protocol version",
-                Some(json!({
-                    "requested": ver,
-                    "supported": profile.supported_version_strings(),
-                })),
-            ));
-        }
-        Some(_) => {}
-    }
+fn unauthorized_http_response() -> Response<McpBody> {
+    let payload = Bytes::from_static(br#"{"error":"unauthorized"}"#);
+    let len = payload.len();
+    let body = Full::new(payload).map_err(|never| match never {}).boxed();
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(
+            header::WWW_AUTHENTICATE,
+            "Bearer realm=\"fullmag-mcp-observer\"",
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .body(body)
+        .expect("401 response must build")
+}
 
-    if header_version != Some(MCP_PROTOCOL_VERSION_2026_07_28) {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id.clone(),
-            JSONRPC_HEADER_MISMATCH_CODE,
-            "HeaderMismatch: MCP-Protocol-Version header is required in 2026-07-28",
-            None,
-        ));
-    }
-
-    if header_method != Some(body_method) {
-        return Err(jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            rpc_id.clone(),
-            JSONRPC_HEADER_MISMATCH_CODE,
-            "HeaderMismatch: Mcp-Method header must match JSON-RPC method",
-            Some(json!({
-                "header": header_method,
-                "body": body_method,
-            })),
-        ));
-    }
-
-    let expected_name: Option<&str> = match body_method {
-        "tools/call" | "prompts/get" => obj
-            .get("params")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str),
-        "resources/read" => obj
-            .get("params")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("uri"))
-            .and_then(Value::as_str),
-        _ => None,
-    };
-
-    match (body_method, expected_name, header_name) {
-        ("tools/call" | "prompts/get" | "resources/read", Some(expected), Some(actual))
-            if expected == actual => {}
-        ("tools/call" | "prompts/get" | "resources/read", expected, actual) => {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id.clone(),
-                JSONRPC_HEADER_MISMATCH_CODE,
-                "HeaderMismatch: Mcp-Name header must match target name",
-                Some(json!({
-                    "header": actual,
-                    "body": expected,
-                })),
-            ));
-        }
-        (_, None, Some(unexpected)) => {
-            return Err(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                rpc_id.clone(),
-                JSONRPC_HEADER_MISMATCH_CODE,
-                "HeaderMismatch: unexpected Mcp-Name header for unnamed method",
-                Some(json!({ "header": unexpected })),
-            ));
-        }
-        _ => {}
-    }
-
-    Ok(())
+fn forbidden_http_response() -> Response<McpBody> {
+    let payload = Bytes::from_static(br#"{"error":"forbidden"}"#);
+    let len = payload.len();
+    let body = Full::new(payload).map_err(|never| match never {}).boxed();
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .body(body)
+        .expect("403 response must build")
 }
 
 fn method_not_allowed_response() -> Response<McpBody> {
-    let body = Full::new(Bytes::from_static(
-        br#"{"error":"method_not_allowed","allowed":["POST"]}"#,
-    ))
-    .map_err(|never| match never {})
-    .boxed();
+    let payload = Bytes::from_static(br#"{"error":"method_not_allowed","allowed":["POST"]}"#);
+    let len = payload.len();
+    let body = Full::new(payload).map_err(|never| match never {}).boxed();
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(header::ALLOW, "POST")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
         .body(body)
         .expect("405 response must build")
 }
@@ -970,6 +807,7 @@ fn method_not_allowed_response() -> Response<McpBody> {
 fn simple_http_error(status: StatusCode, message: &str) -> Response<McpBody> {
     let payload = serde_json::to_vec(&json!({ "error": message }))
         .unwrap_or_else(|_| br#"{"error":"request_rejected"}"#.to_vec());
+    let len = payload.len();
     let body = Full::new(Bytes::from(payload))
         .map_err(|never| match never {})
         .boxed();
@@ -977,6 +815,7 @@ fn simple_http_error(status: StatusCode, message: &str) -> Response<McpBody> {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
         .body(body)
         .expect("error response must build")
 }
@@ -1000,6 +839,8 @@ fn jsonrpc_error_response(
         "error": Value::Object(err_obj),
     });
     let payload = serde_json::to_vec(&envelope).expect("JSON-RPC error serializes");
+    debug_assert!(payload.len() <= MAX_RESPONSE_WIRE_BYTES);
+    let len = payload.len();
     let body = Full::new(Bytes::from(payload))
         .map_err(|never| match never {})
         .boxed();
@@ -1007,6 +848,7 @@ fn jsonrpc_error_response(
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
         .body(body)
         .expect("JSON-RPC error response must build")
 }

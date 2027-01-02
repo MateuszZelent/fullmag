@@ -18,16 +18,16 @@ pub use identity::{
 pub use observation::{
     AllowedSiParameter, Availability, DiagnosticEntry, DiagnosticSeverity,
     DiagnosticSeverityFilter, DiagnosticsPage, DiagnosticsQuery, ExecutedExecutionTier,
-    ExecutionEvidence, ExecutionFallbackRecord, ExecutionQuery, ExecutionSummary, ExecutionTier,
-    ModelMaterialSummary, ModelObjectSummary, ModelQuery, ModelSummary, Observation,
-    ObservationData, ObservationSource, OperationAvailability, PerformanceQuery,
-    PerformanceSummary, QualificationStatus, QualificationSummary, QuantityValueStatus,
-    RateMeasurement, ReadError, ReadQuery, RequestedExecutionTier, ResolvedExecutionTier,
-    ResultsQuery, ResultsSummary, SafeParamValue, ScalarObservation, ScalarQuantityEntry,
-    ScriptDiskState, ScriptDivergenceReason, ScriptMetadata, ScriptQuery, ScriptSceneSyncState,
-    ScriptSourceKind, SessionActiveLaneSummary, SessionSourceAvailability, SessionSummary,
-    SiParameterValue, SolverStageSummary, SolverStatusQuery, StageMetric, StageMetricName,
-    StageResultRef, StageStopReasonCode, StageTimingsMs, StepRange, WarningCode,
+    ExecutionEvidence, ExecutionFallbackRecord, ExecutionModeCode, ExecutionQuery,
+    ExecutionSummary, ExecutionTier, ModelMaterialSummary, ModelObjectSummary, ModelQuery,
+    ModelSummary, Observation, ObservationData, ObservationSource, OperationAvailability,
+    PerformanceQuery, PerformanceSummary, QualificationStatus, QualificationSummary,
+    QuantityValueStatus, RateMeasurement, ReadError, ReadQuery, RequestedExecutionTier,
+    ResolvedExecutionTier, ResultsQuery, ResultsSummary, SafeParamValue, ScalarObservation,
+    ScalarQuantityEntry, ScriptDiskState, ScriptDivergenceReason, ScriptMetadata, ScriptQuery,
+    ScriptSceneSyncState, ScriptSourceKind, SessionActiveLaneSummary, SessionSourceAvailability,
+    SessionSummary, SiParameterValue, SolverStageSummary, SolverStatusQuery, StageMetric,
+    StageMetricName, StageResultRef, StageStopReasonCode, StageTimingsMs, StepRange, WarningCode,
     DEFAULT_PAGE_LIMIT, MAX_DIAGNOSTICS_SCAN, MAX_PAGE_LIMIT, MAX_RESULT_REFS, MAX_RESULT_SCALARS,
     MAX_STAGE_IDS,
 };
@@ -179,5 +179,52 @@ mod tests {
         };
         let _view = ctx.grant_view();
         let _fut = obs.read(ctx, ReadQuery::GetSession);
+    }
+
+    #[test]
+    fn execution_mode_matches_canonical_ir_vocabulary() {
+        assert_eq!(ExecutionModeCode::parse("strict"), Some(ExecutionModeCode::Strict));
+        assert_eq!(ExecutionModeCode::parse("extended"), Some(ExecutionModeCode::Extended));
+        assert_eq!(ExecutionModeCode::parse("hybrid"), Some(ExecutionModeCode::Hybrid));
+        assert_eq!(ExecutionModeCode::parse("relax"), None);
+        assert_eq!(ExecutionModeCode::parse(""), None);
+
+        assert_eq!(
+            ExecutionModeCode::from(fullmag_ir::ExecutionMode::Strict),
+            ExecutionModeCode::Strict
+        );
+        assert_eq!(
+            ExecutionModeCode::from(fullmag_ir::ExecutionMode::Extended),
+            ExecutionModeCode::Extended
+        );
+        assert_eq!(
+            ExecutionModeCode::from(fullmag_ir::ExecutionMode::Hybrid),
+            ExecutionModeCode::Hybrid
+        );
+
+        let serialized = serde_json::to_string(&ExecutionModeCode::Strict).expect("serialize");
+        assert_eq!(serialized, "\"strict\"");
+        assert!(serde_json::from_str::<ExecutionModeCode>("\"relax\"").is_err());
+    }
+
+    #[test]
+    fn domain_id_enforces_utf8_byte_limit() {
+        // 128 two-byte Polish characters = 256 UTF-8 bytes -> accepted.
+        let exact_256_bytes = "ż".repeat(128);
+        assert_eq!(exact_256_bytes.len(), 256);
+        assert!(validate_domain_id(&exact_256_bytes, "id").is_ok());
+
+        // 129 two-byte Polish characters = 258 UTF-8 bytes (still only 129 chars!) -> rejected.
+        let over_256_bytes = "ż".repeat(129);
+        assert_eq!(over_256_bytes.chars().count(), 129);
+        assert_eq!(over_256_bytes.len(), 258);
+        assert!(matches!(
+            validate_domain_id(&over_256_bytes, "id"),
+            Err(IdentityError::TooLong {
+                max_bytes: 256,
+                actual_bytes: 258,
+                ..
+            })
+        ));
     }
 }
