@@ -734,7 +734,7 @@ struct StageProgressProjection {
     last_progress_unix_ms: Option<u64>,
 }
 
-fn time_to_tolerance_seconds(record: &StageExecutionRecord) -> Option<f64> {
+pub(crate) fn time_to_tolerance_seconds(record: &StageExecutionRecord) -> Option<f64> {
     if record.status != crate::types::StageLifecycleState::Completed || !record.converged {
         return None;
     }
