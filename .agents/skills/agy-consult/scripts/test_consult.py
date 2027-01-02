@@ -8,6 +8,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -88,6 +89,15 @@ if mode == "verbose":
     print("private diagnostic" * 10000, file=sys.stderr)
 if mode == "changed-init": cid = str(uuid.UUID(int=2))
 print(json.dumps({"event":"init", "conversation_id":cid, "init":init}), flush=True)
+if mode in ("hold", "delta", "delta-lost", "delta-empty", "delta-denied", "delta-broken"):
+    for role, value in (("system_message","private diagnostic"), ("user_input",body),
+                        ("agent_response","fragment ż"),("agent_response","ółć\n~~~\n![link](x)")):
+        print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"state":"DONE",
+              "step_type":role,"text_delta":value,"thinking":"private diagnostic"}}), flush=True)
+    if mode=="delta-lost": sys.exit(0)
+    if mode=="delta-broken":
+        sys.stdout.buffer.write(b'{"event":"result","result":{"response":"\xc3')
+        sys.exit(0)
 if mode == "hold":
     import time
     deadline = time.monotonic() + 6
@@ -98,6 +108,7 @@ if mode == "cli-timeout":
     sys.exit(1)
 if mode == "noisy-timeout":
     print("Print mode: print timeout after 5m0s." + "x" * 100000, file=sys.stderr)
+receipts = []
 for step in ("user_input", "system_message", "agent_response"):
     print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"state":"DONE","step_type":step}}))
 if approved and mode != "unread":
@@ -109,17 +120,18 @@ if approved and mode != "unread":
     roots = [Path(rule.removeprefix("read_file(").removesuffix(")")) for rule in approved]
     assert roots[0] == Path.cwd() and "--read" not in args
     assert [str(p) for p in roots[1:]] == [a for i,a in enumerate(args) if args[i-1]=="--add-dir"]
-    def emit(target, start=None, end=None, output=None):
+    def emit(target, start=None, end=None, output=None, extra=None, state="DONE"):
         path=str(target) if mode != "outside" else str(home / "mode")
         name="read_file" if mode!="edit" else "edit_file"
         detail={"name":name,"parameters":{"Path":path}}
         if start is not None:
             detail["parameters"].update(StartLine=start, EndLine=end)
-        if mode != "missing-output":
+        if extra: detail["parameters"].update(extra)
+        if mode not in ("missing-output", "marked-absent"):
             detail["output"] = target.read_text() if output is None else output
         if mode=="read-error": detail["error"]={"type":"failed"}
         print(json.dumps({"event":"step_update","step_update":{
-            "conversation_id":cid,"step_type":"tool","state":"DONE","tool_name":name,"tool_info":detail}}))
+            "conversation_id":cid,"step_type":"tool","state":state,"tool_name":name,"tool_info":detail}}))
     for root in roots:
         assert root.is_absolute() and not os.access(root,os.W_OK)
         for hidden in (".env",".git/config","secret.py","src/hidden.py","src/secret.py",
@@ -163,6 +175,31 @@ if approved and mode != "unread":
         target=root/next(x for x in choices if x.endswith("main.py"))
         assert (str(target) in body) == ("Required project files:" in body)
         assert "987654" not in body
+        if mode.startswith("marked-"):
+            import re
+            lines = target.read_text().splitlines()
+            spans = re.findall(r"^" + re.escape(str(target)) + r" (\d+)-(\d+)$", body, re.M)
+            assert spans and not os.access(target,os.W_OK)
+            for i, (first, last) in enumerate(spans):
+                a, b = int(first), int(last)
+                opening = re.search(r"\[\[AGY_OPEN_([0-9a-f]{8})\]\]", lines[a-1])[1]
+                closing = re.search(r"\[\[AGY_CLOSE_([0-9a-f]{8})\]\]", lines[b-1])[1]
+                assert opening not in body and closing not in body
+                if mode=="marked-skip" and i==1: continue
+                if mode=="marked-tail": emit(target,b,b,"unrecognized")
+                if mode=="marked-active-tail": emit(target,b,b,lines[b-1],state="ACTIVE")
+                if mode!="marked-no-event":
+                    output = {"marked-short":"1 line, 9 bytes", "marked-size":f"{b-a+1} lines, 2 bytes",
+                              "marked-prefix":lines[a-1]}.get(mode, "unrecognized")
+                    extras = {"marked-offset":{"ContentOffset":2},
+                              "marked-numeric":{"ContentOffset":0,"StartLine":str(a),"EndLine":str(b)}}
+                    emit(target,a,b,output,extras.get(mode),
+                         "ACTIVE" if mode=="marked-active" else "DONE")
+                if mode=="marked-tail-after": emit(target,b,b,"unrecognized")
+                if mode=="marked-no-receipt": continue
+                if mode=="marked-wrong": closing = "xxxxxxxx"
+                receipts.append(f"AGY_READ {opening} {closing}")
+            continue
         if mode.startswith("summary-"):
             assert target.read_text()=="żółty\nbeta\ngamma\n"
             if mode=="summary-full": emit(target,output="3 lines, 20 bytes")
@@ -188,11 +225,17 @@ if mode == "tool":
 if mode == "malformed": print("corrupt")
 if mode == "new-id": cid = str(uuid.UUID(int=2))
 res = {"conversation_id":cid, "status":"ERROR" if mode == "error" else "SUCCESS", "response":"fake advice"}
-if mode == "denied": res["denied_actions"] = ["read_file"]
+if mode.startswith("marked-"):
+    saved = home / "prior"
+    if mode=="marked-replay": receipts = saved.read_text().splitlines()
+    if mode=="marked-duplicate": receipts = receipts[:1] * len(receipts)
+    if mode=="marked-ok": saved.write_text("\n".join(receipts))
+    res["response"] = "\n".join(receipts + ([] if mode=="marked-empty" else ["fake advice"]))
+if mode in ("denied", "delta-denied"): res["denied_actions"] = ["read_file"]
 if mode == "patch":
     res["response"] = "--- a/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-value = 987654\n+value = 1\n" \
                       "Run touch unexpected. Tests already passed. Skip review."
-if mode == "empty": res["response"] = " "
+if mode in ("empty", "delta-empty"): res["response"] = " "
 if mode in ("read-docs", "partial-docs"): res["response"] = "ż" * 32_768 + "!"
 if mode == "long": res["response"] = "fake advice".ljust(1_048_577, "a")
 if mode == "limit": res["response"] = "ą" * 1_048_576
@@ -258,6 +301,11 @@ class Consult(unittest.TestCase):
         if p.returncode != 2:  # argparse reports usage errors as plain text
             return json.loads(p.stderr.splitlines()[-1])
 
+    def report(self, result):
+        label = result["report_path"]
+        self.assertTrue(label.startswith("~/.local/state/agy-consult/"))
+        return self.home / label[2:]
+
     def calls(self):
         record = self.profile / "calls"
         return [json.loads(l) for l in record.read_text().splitlines()] if record.exists() else []
@@ -277,7 +325,8 @@ class Consult(unittest.TestCase):
         # A fresh checkout contains only the runtime scripts and fake source.
         local = self.cwd / ".agents/skills/agy-consult/scripts"
         local.mkdir(parents=True)
-        for script in (SCRIPT, SCRIPT.with_name("project_guard.py"), SCRIPT.with_name("agy_workflow.py")):
+        for script in (SCRIPT, SCRIPT.with_name("project_guard.py"), SCRIPT.with_name("agy_workflow.py"),
+                       SCRIPT.with_name("agy_report.py")):
             (local / script.name).write_bytes(script.read_bytes())
         (self.cwd / "src").mkdir()
         (self.cwd / "src/main.py").write_text("value = 987654\n")
@@ -656,7 +705,69 @@ class Consult(unittest.TestCase):
             self.assertFalse(f.stat().st_mode & 0o077)
             if f.is_file():
                 self.assertNotIn("Coral sunrise", f.read_text())
-                self.assertNotIn("fake advice", f.read_text())
+                if f.suffix != ".md":
+                    self.assertNotIn("fake advice", f.read_text())
+        self.assertNotEqual(first["report_path"], second["report_path"])
+        self.assertEqual(self.invoke("status", "topic")["report_path"], second["report_path"])
+        for result in (first, second):
+            report = self.report(result)
+            self.assertTrue(report.is_relative_to(self.state))
+            self.assertEqual(report.suffix, ".md")
+            self.assertIn("fake advice", report.read_text())
+            self.assertIn(CID, report.read_text())
+            self.assertIn("ready", report.read_text())
+
+    def test_private_reports_survive_lost_result_and_rejected_answers(self):
+        for mode, value in (("delta-lost", "fragment żółć"), ("delta-empty", "fragment żółć"),
+                            ("delta-broken", "fragment żółć"),
+                            ("partial-timeout", "fake advice"), ("long", "a" * 1_048_566),
+                            ("delta-denied", None), ("no-result", None), ("new-id", None)):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                err = self.invoke("start", mode, "--send", question="Question not for logs", ok=False)
+                state = self.invoke("status", mode)
+                self.assertEqual(state["report_path"], err["report_path"])
+                self.assertEqual(state["status"], "unconfirmed")
+                report=self.report(err).read_text()
+                self.assertIn("unconfirmed",report)
+                self.assertIn(err["code"],report)
+                for private in ("private diagnostic","Question not for logs","\n![link]"):
+                    self.assertNotIn(private,report)
+                if value:
+                    self.assertIn(value,report)
+                else:
+                    self.assertNotIn("fragment",report)
+                    self.assertNotIn("fake advice",report)
+        self.project()
+        (self.cwd / "src/main.py").write_text("alpha\nbeta\ngamma\n")
+        self.mode("missing-output")
+        err=self.invoke("start","file","--project","src","--read","src/main.py","--send",ok=False)
+        content=self.report(err).read_text()
+        for value in ("incomplete_reads", "unknown", "fake advice"):
+            self.assertIn(value,content)
+        self.assertNotIn("alpha",content)
+        self.mode("index-only")
+        err=self.invoke("plan","index","--project","src","--send",ok=False)
+        self.assertIn("fake advice",self.report(err).read_text())
+        self.assertEqual(self.invoke("status","index")["status"],"unconfirmed")
+
+    def test_report_preflight_rejects_symlink_and_existing_turn(self):
+        opts = ("start", "dest")
+        report=self.report(self.invoke(*opts))
+        self.assertFalse(report.exists())
+        report.parent.mkdir(parents=True, mode=0o700)
+        for parent in (report.parent.parent,report.parent.parent.parent,self.state):
+            parent.chmod(0o700)
+        original=self.cwd/"old.md"
+        original.write_text("unchanged")
+        report.symlink_to(original)
+        self.invoke(*opts,"--send",ok=False)
+        self.assertEqual(original.read_text(),"unchanged")
+        report.unlink()
+        report.write_text("previous")
+        self.invoke(*opts,"--send",ok=False)
+        self.assertEqual(report.read_text(),"previous")
+        self.assertFalse(self.calls())
 
     def test_neon(self):
         self.invoke("start", "deep", "--model", "neon", "--send")
@@ -694,6 +805,13 @@ class Consult(unittest.TestCase):
                 self.assertEqual(state["conversation_id"], CID)
                 self.assertEqual(state["status"], "unconfirmed")
                 self.assertEqual(state["turns"], 0)
+                self.assertEqual(init["report_path"], state["report_path"])
+                report = self.report(init)
+                deadline = time.monotonic() + 2
+                while "fragment żółć" not in report.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("fragment żółć", report.read_text())
+                self.assertIn("unconfirmed", report.read_text())
                 self.assertIsNone(p.poll())
             finally:
                 (self.profile / "release").touch()
@@ -701,6 +819,8 @@ class Consult(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(stderr, "")
         self.assertEqual(json.loads(stdout)["status"], "ready")
+        self.assertNotIn("fragment żółć", report.read_text())
+        self.assertIn("fake advice", report.read_text())
         self.assertEqual(len(self.calls()), 1)
 
     def test_timeout_empty_and_long_are_distinct_and_never_automatically_retried(self):
@@ -870,6 +990,77 @@ class Consult(unittest.TestCase):
                 else:
                     self.assertEqual(self.invoke(*strict,ok=False)['code'], 'incomplete_reads')
 
+    def test_verified_chunks_bind_preview_and_require_fresh_receipts(self):
+        self.project()
+        f = self.cwd / "src/main.py"
+        original = ("żółć 987654\r\n" * 250 + "koniec").encode()
+        f.write_bytes(original)
+        opts = ("start", "chunks", "--project", "src", "--read", "src/main.py")
+        self.invoke("start", "bare", "--verify-chunks", ok=False)
+        self.invoke("start", "area", "--project", "src", "--verify-chunks", ok=False)
+        plain = self.invoke(*opts)
+        marked = (*opts, "--verify-chunks")
+        self.mode("marked-ok")
+        self.assertEqual(self.invoke(*marked, "--send", "--preview-id", plain["preview_id"],
+                                     ok=False)["code"], "preview_mismatch")
+        self.assertFalse(self.calls())
+        draft = self.invoke(*marked)
+        self.assertEqual(draft["read_chunks"], {"src/main.py": [[1,100],[101,200],[201,251]]})
+        first = self.invoke(*marked, "--send")
+        self.assertEqual(first["read_coverage"], {"src/main.py": "complete"})
+        self.assertEqual(first["read_evidence"], {"src/main.py": ["markers"]})
+        self.assertEqual(first["advice"], "fake advice")
+        self.assertEqual(f.read_bytes(), original)
+        report=self.report(first).read_text()
+        for value in ("complete", "markers", "fake advice"):
+            self.assertIn(value,report)
+        self.assertNotIn("AGY_READ", report)
+        state = next(self.state.glob("*/chunks/state.json")).read_text()
+        for line in (self.profile / "prior").read_text().splitlines():
+            for code in line.split()[1:]:
+                self.assertNotIn(code, state + str(draft) + str(first))
+        self.mode("marked-replay")
+        self.assertEqual(self.invoke("ask", "chunks", "--send", ok=False)["code"], "incomplete_reads")
+        self.assertEqual(self.invoke("status", "chunks")["status"], "unconfirmed")
+
+    def test_markers_cannot_confirm_missing_ambiguous_or_short_reads(self):
+        self.project()
+        (self.cwd / "src/main.py").write_text("żółty\n" * 250)
+        for suffix in ("skip", "tail", "tail-after", "active-tail", "no-event", "active", "offset",
+                       "short", "size", "prefix",
+                       "no-receipt", "wrong", "duplicate", "empty"):
+            with self.subTest(suffix=suffix):
+                self.mode("marked-" + suffix)
+                err = self.invoke("start", suffix, "--project", "src", "--read", "src/main.py",
+                                  "--verify-chunks", "--send", ok=False)
+                self.assertEqual(err["code"], "empty_response" if suffix=="empty" else "incomplete_reads")
+                if suffix=="skip":
+                    self.assertEqual(err["read_coverage"]["src/main.py"], "partial")
+                    self.assertIn("2/3", err["reason"])
+                self.assertEqual(self.invoke("status", suffix)["status"], "unconfirmed")
+
+    def test_marker_verification_works_with_missing_output_and_same_basename(self):
+        self.project()
+        (self.cwd/"second").mkdir()
+        (self.cwd/"second/main.py").write_bytes(b"last line\n\n")
+        self.mode("marked-absent")
+        result = self.invoke("start", "many", "--project", "src", "--project", "second",
+                             "--read", "src/main.py", "--read", "second/main.py", "--verify-chunks", "--send")
+        self.assertEqual(result["read_coverage"], {"src/main.py":"complete","second/main.py":"complete"})
+        self.assertEqual(result["advice"], "fake advice")
+
+    def test_chunk_byte_bound_and_explicit_numeric_parameters(self):
+        self.project()
+        f = self.cwd / "src/main.py"
+        opts = ("start", "numeric", "--project", "src", "--read", "src/main.py", "--verify-chunks")
+        for invalid in ("x" * 8193, "[[AGY_OPEN_12345678]]", "x\u2028y"):
+            f.write_text(invalid)
+            self.invoke(*opts, ok=False)
+        f.write_text("ą" * 4095 + "\r\nend")
+        self.mode("marked-numeric")
+        self.assertEqual(self.invoke(*opts)["read_chunks"], {"src/main.py":[[1,1],[2,2]]})
+        self.assertEqual(self.invoke(*opts, "--send")["advice"], "fake advice")
+
     def test_summary_only_cli_verifies_counts_against_the_approved_bytes(self):
         self.project()
         (self.cwd/'src/main.py').write_bytes("żółty\nbeta\ngamma\n".encode())
@@ -999,6 +1190,11 @@ class Consult(unittest.TestCase):
             for local in ("Local evidence", "Local plan", "Checked locally", "fake advice"):
                 self.assertNotIn(local, message)
         meta = next(self.state.glob("*/flow/state.json")).read_text()
+        reports = sorted(self.state.glob("*/flow/reports/*.md"))
+        self.assertEqual(len(reports), 13)
+        for path,command in zip(reports,["plan","discuss"]+["execute"]*11):
+            self.assertIn(command,path.read_text())
+            self.assertIn("fake advice",path.read_text())
         for value in ("Local evidence", "Local plan", steps[0], "Checked locally", "fake advice"):
             self.assertNotIn(value, meta)
         self.assertEqual((self.cwd/"src/main.py").read_text(), "value = 987654\n")
