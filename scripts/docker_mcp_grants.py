@@ -1,54 +1,69 @@
 #!/usr/bin/env python3
-"""Host and trusted container-client MCP grant control and zero-leak secret delivery.
+"""Host MCP grant control operator commands, token delivery, and CLI entrypoint.
 
-Secrets never enter Compose YAML, compose.json, build receipts, argv, logs,
-host storage, or NEXT_PUBLIC_* variables:
-- Host-only tmpfs ($XDG_RUNTIME_DIR/fullmag-mcp/<project_sha[:16]>/, 0700/0600)
-  stores plaintext control.token and an operator copy of api-auth.token.
-- Backend receives ONLY SHA-256 digests for control_token and gateway_token
-  under /opt/fullmag/control/backend/mcp/ (0700 dir, 0600 files), plus
-  api-auth.token (invisible to frontend, which mounts only subpath frontend/).
-- Frontend receives ONLY /opt/fullmag/control/mcp-gateway.token (0600).
-- Grant IPC runs over backend's ephemeral tmpfs Unix socket
-  /tmp/fullmag-mcp/ctl.sock via `docker exec -i ... --container-client` stdin.
+Cohesively split across:
+- `docker_mcp_secrets.py`: ephemeral tmpfs secret store, hash-only backend
+  provisioning/compensation, and zero-secret Compose env overlay.
+- `docker_mcp_socket_client.py`: trusted backend Unix socket client and REST
+  auth connectivity preflight.
+- `docker_mcp_grants.py`: operator actions (`preview`, `issue` with auto-revoke
+  on delivery failure, `list`, `revoke`), opaque base64url UTF-8 decoding, and
+  `--container-client` executable entrypoint.
 """
 from __future__ import annotations
 
-import argparse
+import base64
 from collections.abc import Callable, Mapping, Sequence
-import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import secrets
-import shutil
-import socket
-import stat
-import subprocess
 import sys
-import tempfile
 
-MCP_PROFILE_OFF = "off"
-MCP_PROFILE_OBSERVER_V1 = "observer.v1"
-ALLOWED_MCP_PROFILES = frozenset({MCP_PROFILE_OFF, MCP_PROFILE_OBSERVER_V1})
-DEFAULT_CONTROL_SOCKET = "/tmp/fullmag-mcp/ctl.sock"
+# Re-exported cohesive helpers (S01 decomposition) for caller/test compatibility.
+from docker_mcp_secrets import (
+    ALLOWED_MCP_PROFILES,
+    BACKEND_API_AUTH_CONTAINER_PATH,
+    BACKEND_API_AUTH_HELPER_SNIPPET,
+    BACKEND_API_AUTH_RELATIVE,
+    BACKEND_CONTROL_SHA256_CONTAINER_PATH,
+    BACKEND_CONTROL_SHA256_RELATIVE,
+    BACKEND_GATEWAY_SHA256_CONTAINER_PATH,
+    BACKEND_GATEWAY_SHA256_RELATIVE,
+    BACKEND_MCP_DIR_RELATIVE,
+    DEFAULT_CONTROL_SOCKET,
+    FRONTEND_GATEWAY_CONTAINER_PATH,
+    FRONTEND_GATEWAY_RELATIVE,
+    MCP_PROFILE_OBSERVER_V1,
+    MCP_PROFILE_OFF,
+    McpGrantError,
+    _assert_no_symlinks,
+    _assert_outside_roots,
+    _filesystem_type_for_path,
+    _read_private_hex_token,
+    _write_private_file,
+    apply_mcp_compose_environment,
+    clear_group_secrets as _clear_group_secrets_impl,
+    host_secret_dir as _host_secret_dir_impl,
+    provision_group_secrets as _provision_group_secrets_impl,
+    reconcile_off_secrets as _reconcile_off_secrets_impl,
+    retained_mcp_profile,
+    validate_mcp_profile,
+    wipe_host_secrets as _wipe_host_secrets_impl,
+)
+from docker_mcp_socket_client import (
+    CONTROL_SOCKET_TIMEOUT_SECONDS,
+    CONTROL_WIRE_VERSION,
+    MAX_CONTROL_REQUEST_BYTES,
+    MAX_CONTROL_RESPONSE_BYTES,
+    _REST_AUTH_PROBE_SCRIPT,
+    _container_client_main,
+    _docker_exec_transport,
+    container_client_roundtrip,
+    execute_grant_op as _execute_grant_op_impl,
+    probe_rest_auth_connectivity,
+    validate_rest_auth_probe_result,
+)
 
-BACKEND_MCP_DIR_RELATIVE = "backend/mcp"
-BACKEND_API_AUTH_RELATIVE = "backend/mcp/api-auth.token"
-BACKEND_CONTROL_SHA256_RELATIVE = "backend/mcp/control-token.sha256"
-BACKEND_GATEWAY_SHA256_RELATIVE = "backend/mcp/gateway-token.sha256"
-FRONTEND_GATEWAY_RELATIVE = "frontend/mcp-gateway.token"
-
-BACKEND_API_AUTH_CONTAINER_PATH = "/opt/fullmag/control/backend/mcp/api-auth.token"
-BACKEND_CONTROL_SHA256_CONTAINER_PATH = "/opt/fullmag/control/backend/mcp/control-token.sha256"
-BACKEND_GATEWAY_SHA256_CONTAINER_PATH = "/opt/fullmag/control/backend/mcp/gateway-token.sha256"
-FRONTEND_GATEWAY_CONTAINER_PATH = "/opt/fullmag/control/mcp-gateway.token"
-
-CONTROL_WIRE_VERSION = 1
-MAX_CONTROL_REQUEST_BYTES = 8 * 1024
-MAX_CONTROL_RESPONSE_BYTES = 64 * 1024
-CONTROL_SOCKET_TIMEOUT_SECONDS = 2.0
 
 OBSERVER_PERMISSIONS = (
     "session.read",
@@ -65,336 +80,7 @@ MIN_TTL_SECONDS = 30
 DEFAULT_TTL_SECONDS = 900
 MAX_TTL_SECONDS = 3600
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_BACKEND_MCP_ENV_KEYS = (
-    "FULLMAG_MCP_PUBLIC_PORT",
-    "FULLMAG_MCP_CONTROL_SOCKET",
-    "FULLMAG_API_AUTH_TOKEN",
-    "FULLMAG_API_AUTH_TOKEN_FILE",
-    "FULLMAG_MCP_CONTROL_TOKEN",
-    "FULLMAG_MCP_CONTROL_TOKEN_SHA256_FILE",
-    "FULLMAG_MCP_GATEWAY_TOKEN",
-    "FULLMAG_MCP_GATEWAY_TOKEN_SHA256_FILE",
-)
-_FRONTEND_MCP_ENV_KEYS = (
-    "FULLMAG_MCP_PUBLIC_PORT",
-    "FULLMAG_MCP_GATEWAY_TOKEN",
-    "FULLMAG_MCP_GATEWAY_TOKEN_FILE",
-    "FULLMAG_API_AUTH_TOKEN",
-    "FULLMAG_API_AUTH_TOKEN_FILE",
-)
-
-# Shared, self-contained helper embedded in backend-internal loopback /v2/*
-# probe scripts so lifecycle checks authenticate cleanly under observer.v1
-# without ever logging or exposing Bearer secrets.
-BACKEND_API_AUTH_HELPER_SNIPPET = r"""
-def _fm_api_auth_headers(extra=None):
-    import os as _os, stat as _stat
-    from pathlib import Path as _Path
-    headers = dict(extra) if extra else {}
-    tok = _os.environ.get('FULLMAG_API_AUTH_TOKEN', '').strip()
-    if not tok:
-        p_raw = _os.environ.get('FULLMAG_API_AUTH_TOKEN_FILE', '').strip()
-        if p_raw:
-            p = _Path(p_raw)
-            if not p.is_absolute() or any(part == '..' for part in p.parts):
-                raise RuntimeError('invalid FULLMAG_API_AUTH_TOKEN_FILE path')
-            cur = _Path(p.anchor)
-            for part in p.parts[1:]:
-                cur /= part
-                if _stat.S_ISLNK(cur.lstat().st_mode):
-                    raise RuntimeError('symlink in FULLMAG_API_AUTH_TOKEN_FILE')
-            fd = _os.open(p, _os.O_RDONLY | getattr(_os, 'O_NOFOLLOW', 0) | getattr(_os, 'O_NONBLOCK', 0))
-            try:
-                st = _os.fstat(fd)
-                if (not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                        or st.st_uid != _os.getuid() or _stat.S_IMODE(st.st_mode) != 0o600
-                        or st.st_size > 256):
-                    raise RuntimeError('unsafe FULLMAG_API_AUTH_TOKEN_FILE')
-                raw = _os.read(fd, 257)
-                if len(raw) > 256:
-                    raise RuntimeError('oversized FULLMAG_API_AUTH_TOKEN_FILE')
-                tok = raw.decode('ascii').strip()
-            finally:
-                _os.close(fd)
-    if tok:
-        if '\r' in tok or '\n' in tok:
-            raise RuntimeError('invalid api auth token')
-        headers['Authorization'] = 'Bearer ' + tok
-    return headers
-"""
-
-# Read-only REST auth connectivity probe executed inside backend before grant ops.
-_REST_AUTH_PROBE_SCRIPT = r"""
-import json, os, stat, urllib.error, urllib.request
-from pathlib import Path
-
-def emit(ok, reason, *, healthz_status=None, unauth_status=None, auth_status=None):
-    print(json.dumps({
-        "ok": ok,
-        "reason": reason,
-        "healthz_status": healthz_status,
-        "unauth_status": unauth_status,
-        "auth_status": auth_status,
-    }))
-
-def read_auth_token():
-    raw_env = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
-    if raw_env:
-        if "\r" in raw_env or "\n" in raw_env:
-            return None, "invalid_env_token"
-        return raw_env, None
-    raw_path = os.environ.get("FULLMAG_API_AUTH_TOKEN_FILE", "").strip()
-    if not raw_path:
-        return None, "missing_auth_token_config"
-    path = Path(raw_path)
-    if not path.is_absolute() or any(part == ".." for part in path.parts):
-        return None, "invalid_auth_token_path"
-    cur = Path(path.anchor)
-    for part in path.parts[1:]:
-        cur /= part
-        try:
-            st = cur.lstat()
-        except OSError:
-            return None, "missing_auth_token_file"
-        if stat.S_ISLNK(st.st_mode):
-            return None, "symlink_auth_token_file"
-    fd = None
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600
-                or st.st_size > 256):
-            return None, "unsafe_auth_token_file"
-        raw = os.read(fd, 257)
-        if len(raw) > 256:
-            return None, "oversized_auth_token_file"
-        token = raw.decode("ascii").strip()
-    except (OSError, UnicodeDecodeError):
-        return None, "unreadable_auth_token_file"
-    finally:
-        if fd is not None:
-            os.close(fd)
-    if not token or "\r" in token or "\n" in token:
-        return None, "invalid_auth_token_content"
-    return token, None
-
-def get_status(url_path, token=None):
-    headers = {"Accept": "application/json", "Host": "127.0.0.1:8081"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request("http://127.0.0.1:8081" + url_path, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            resp.read(65536)
-            return resp.status
-    except urllib.error.HTTPError as err:
-        return err.code
-    except OSError:
-        return None
-
-hz = get_status("/healthz")
-if hz != 200:
-    emit(False, "healthz_unavailable", healthz_status=hz)
-    raise SystemExit(0)
-
-token, err = read_auth_token()
-if err is not None:
-    emit(False, err, healthz_status=hz)
-    raise SystemExit(0)
-
-unauth = get_status("/v2/platform/health")
-if unauth != 401:
-    emit(False, "rest_auth_not_enforced", healthz_status=hz, unauth_status=unauth)
-    raise SystemExit(0)
-
-auth = get_status("/v2/platform/health", token=token)
-if auth != 200:
-    emit(False, "rest_auth_rejected", healthz_status=hz, unauth_status=unauth, auth_status=auth)
-    raise SystemExit(0)
-
-emit(True, "ok", healthz_status=hz, unauth_status=unauth, auth_status=auth)
-"""
-
-
-class McpGrantError(RuntimeError):
-    """Fail-closed error for MCP profile, secret delivery, or grant control."""
-
-
-def validate_mcp_profile(raw: object) -> str:
-    """Validate optional MCP profile selection; omitted/empty defaults to off."""
-    if raw is None or raw == "":
-        return MCP_PROFILE_OFF
-    if not isinstance(raw, str) or raw not in ALLOWED_MCP_PROFILES:
-        raise McpGrantError(
-            f"Unsupported MCP profile {raw!r}; expected one of: off, observer.v1"
-        )
-    return raw
-
-
-def retained_mcp_profile(document: Mapping[str, object]) -> str:
-    """Read and validate the retained MCP profile from a Compose document."""
-    services = document.get("services") if isinstance(document, Mapping) else None
-    backend = services.get("backend") if isinstance(services, Mapping) else None
-    env = backend.get("environment") if isinstance(backend, Mapping) else None
-    if not isinstance(env, Mapping):
-        return MCP_PROFILE_OFF
-    raw = env.get("FULLMAG_MCP_PROFILE")
-    if raw is None or raw == "":
-        return MCP_PROFILE_OFF
-    return validate_mcp_profile(raw)
-
-
-def apply_mcp_compose_environment(
-    document: dict,
-    *,
-    mcp_profile: str,
-    port: int,
-) -> None:
-    """Apply ONLY non-secret MCP config paths/flags to rendered Compose services."""
-    profile = validate_mcp_profile(mcp_profile)
-    if type(port) is not int or not (1 <= port <= 65535):
-        raise McpGrantError(f"Invalid MCP public loopback port: {port!r}")
-    services = document.get("services")
-    if not isinstance(services, dict):
-        raise McpGrantError("Compose document has no services map")
-    backend_env = services.get("backend", {}).get("environment")
-    frontend_env = services.get("frontend", {}).get("environment")
-    if not isinstance(backend_env, dict) or not isinstance(frontend_env, dict):
-        raise McpGrantError("Compose document backend/frontend environment maps are malformed")
-
-    for key in _BACKEND_MCP_ENV_KEYS:
-        backend_env.pop(key, None)
-    for key in _FRONTEND_MCP_ENV_KEYS:
-        frontend_env.pop(key, None)
-
-    backend_env["FULLMAG_MCP_PROFILE"] = profile
-    frontend_env["FULLMAG_MCP_PROFILE"] = profile
-    if profile == MCP_PROFILE_OBSERVER_V1:
-        backend_env.update({
-            "FULLMAG_MCP_PUBLIC_PORT": str(port),
-            "FULLMAG_MCP_CONTROL_SOCKET": DEFAULT_CONTROL_SOCKET,
-            "FULLMAG_API_AUTH_TOKEN_FILE": BACKEND_API_AUTH_CONTAINER_PATH,
-            "FULLMAG_MCP_CONTROL_TOKEN_SHA256_FILE": BACKEND_CONTROL_SHA256_CONTAINER_PATH,
-            "FULLMAG_MCP_GATEWAY_TOKEN_SHA256_FILE": BACKEND_GATEWAY_SHA256_CONTAINER_PATH,
-        })
-        frontend_env.update({
-            "FULLMAG_MCP_PUBLIC_PORT": str(port),
-            "FULLMAG_MCP_GATEWAY_TOKEN_FILE": FRONTEND_GATEWAY_CONTAINER_PATH,
-        })
-
-
-def _assert_no_symlinks(path: Path, label: str) -> None:
-    if not path.is_absolute() or any(part == ".." for part in path.parts):
-        raise McpGrantError(f"{label} must be an absolute path without parent traversal")
-    current = Path(path.anchor)
-    for part in path.parts[1:]:
-        current /= part
-        try:
-            st = current.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            raise McpGrantError(f"Cannot inspect {label}: {error}") from error
-        if stat.S_ISLNK(st.st_mode):
-            raise McpGrantError(f"{label} must not traverse a symlink: {current}")
-
-
-def _assert_outside_roots(path: Path, forbidden_roots: Sequence[Path], label: str) -> None:
-    resolved_parent = path.parent.resolve(strict=False)
-    candidate = resolved_parent / path.name
-    for root in forbidden_roots:
-        resolved_root = Path(root).resolve(strict=False)
-        try:
-            candidate.relative_to(resolved_root)
-        except ValueError:
-            continue
-        raise McpGrantError(f"{label} must reside outside forbidden root {resolved_root}")
-
-
-def _ensure_private_dir(path: Path, label: str) -> Path:
-    _assert_no_symlinks(path, label)
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
-    st = path.lstat()
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        raise McpGrantError(f"{label} is not a private directory")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise McpGrantError(f"{label} is not owned by the current user")
-    if stat.S_IMODE(st.st_mode) != 0o700:
-        raise McpGrantError(f"{label} must have mode 0700")
-    return path
-
-
-def _write_private_file(path: Path, content: bytes, label: str) -> None:
-    _assert_no_symlinks(path, label)
-    parent = path.parent
-    if not parent.is_dir() or parent.is_symlink():
-        raise McpGrantError(f"{label} parent directory is missing or symlinked")
-    if path.exists():
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_nlink != 1:
-            raise McpGrantError(f"{label} target is not a regular non-linked file")
-    tmp_name = f".{path.name}.tmp.{secrets.token_hex(8)}"
-    tmp_path = parent / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_path, flags, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        view = memoryview(content)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
-    os.chmod(path, 0o600)
-
-
-def _read_private_hex_token(path: Path, label: str) -> str:
-    _assert_no_symlinks(path, label)
-    parent_st = path.parent.lstat()
-    if (
-        not stat.S_ISDIR(parent_st.st_mode)
-        or (hasattr(os, "getuid") and parent_st.st_uid != os.getuid())
-        or stat.S_IMODE(parent_st.st_mode) != 0o700
-    ):
-        raise McpGrantError(f"{label} parent directory must be private (0700)")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise McpGrantError(f"Cannot open {label}: {error}") from error
-    try:
-        st = os.fstat(fd)
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
-            or (hasattr(os, "getuid") and st.st_uid != os.getuid())
-            or stat.S_IMODE(st.st_mode) != 0o600
-            or st.st_size > 256
-        ):
-            raise McpGrantError(f"{label} must be a 0600 regular file owned by the current user")
-        raw = os.read(fd, 257)
-        if len(raw) > 256:
-            raise McpGrantError(f"{label} exceeds size bound")
-    finally:
-        os.close(fd)
-    try:
-        token = raw.decode("ascii").strip()
-    except UnicodeDecodeError as error:
-        raise McpGrantError(f"{label} is not valid ASCII") from error
-    if not _HEX64_RE.fullmatch(token):
-        raise McpGrantError(f"{label} must contain a 64-character lowercase hex token")
-    return token
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]{1,512}$")
 
 
 def host_secret_dir(
@@ -402,98 +88,49 @@ def host_secret_dir(
     *,
     runtime_root: Path | None = None,
     forbidden_roots: Sequence[Path] = (),
+    allow_non_tmpfs_for_tests: bool = False,
+    require_tmpfs: bool = True,
 ) -> Path:
-    """Resolve the host-only ephemeral runtime directory for one Compose group."""
-    if not isinstance(compose_project, str) or not compose_project.strip():
-        raise McpGrantError("Compose project name is required for host secret directory")
-    if runtime_root is not None:
-        base = Path(runtime_root)
-    else:
-        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        if xdg:
-            base = Path(xdg)
-        else:
-            uid = os.getuid() if hasattr(os, "getuid") else 0
-            base = Path(tempfile.gettempdir()) / f"fullmag-mcp-runtime-{uid}"
-    project_hash = hashlib.sha256(compose_project.encode("utf-8")).hexdigest()[:16]
-    target = base / "fullmag-mcp" / project_hash
-    _assert_no_symlinks(target, "host MCP secret directory")
-    if forbidden_roots:
-        _assert_outside_roots(target, forbidden_roots, "host MCP secret directory")
-    return target
-
-
-def wipe_host_secrets(compose_project: str, *, runtime_root: Path | None = None) -> None:
-    """Remove host-only ephemeral MCP secrets for one Compose group."""
-    try:
-        secret_dir = host_secret_dir(compose_project, runtime_root=runtime_root)
-    except McpGrantError:
-        return
-    if secret_dir.exists() and not secret_dir.is_symlink():
-        for name in ("control.token", "api-auth.token"):
-            candidate = secret_dir / name
-            if candidate.exists() or candidate.is_symlink():
-                try:
-                    candidate.unlink()
-                except OSError:
-                    pass
-        try:
-            secret_dir.rmdir()
-        except OSError:
-            pass
-
-
-def _default_control_private_writer(
-    control,
-    relative: str,
-    data: bytes,
-    *,
-    dir_mode: int,
-    file_mode: int,
-) -> None:
-    from docker_build_control import bounded_capture
-
-    path = control.path(relative)
-    parent = str(PurePosixPath(path).parent)
-    dir_oct = f"{dir_mode:04o}"
-    file_oct = f"{file_mode:04o}"
-    script = (
-        f"umask 077; mkdir -p '{parent}'; "
-        f"test \"$(readlink -f '{parent}')\" = '{parent}'; "
-        f"chmod {dir_oct} '{parent}'; "
-        f"test ! -L '{path}'; "
-        f"if test -e '{path}'; then test -f '{path}'; test $(stat -c %h '{path}') = 1; fi; "
-        f"t=$(mktemp '{parent}/.mcp.XXXXXXXX'); "
-        f"trap 'rm -f -- \"$t\"' EXIT; "
-        f"chmod {file_oct} \"$t\"; "
-        f"cat > \"$t\"; sync \"$t\"; "
-        f"mv -T -- \"$t\" '{path}'; chmod {file_oct} '{path}'; sync '{parent}'"
+    return _host_secret_dir_impl(
+        compose_project,
+        runtime_root=runtime_root,
+        forbidden_roots=forbidden_roots,
+        allow_non_tmpfs_for_tests=allow_non_tmpfs_for_tests,
+        require_tmpfs=require_tmpfs,
+        fs_type_fn=_filesystem_type_for_path,
     )
-    result = bounded_capture(control.helper_args(script), data=data, timeout=90)
-    if result.returncode != 0:
-        raise McpGrantError(
-            "Failed to seed private MCP secret/digest file in BuildControl volume"
-        )
 
 
-def _default_control_private_cleaner(
-    control,
-    relatives: tuple[str, ...],
-    directories: tuple[str, ...],
+def wipe_host_secrets(
+    compose_project: str,
+    *,
+    runtime_root: Path | None = None,
+    allow_non_tmpfs_for_tests: bool = False,
 ) -> None:
-    from docker_build_control import bounded_capture
+    _wipe_host_secrets_impl(
+        compose_project,
+        runtime_root=runtime_root,
+        allow_non_tmpfs_for_tests=allow_non_tmpfs_for_tests,
+        fs_type_fn=_filesystem_type_for_path,
+    )
 
-    lines = ["set -euo pipefail"]
-    for rel in relatives:
-        path = control.path(rel)
-        lines.append(f"if test -e '{path}' -o -L '{path}'; then rm -f -- '{path}'; fi")
-    for rel_dir in directories:
-        path = control.path(rel_dir)
-        lines.append(f"if test -d '{path}' && test ! -L '{path}'; then rmdir -- '{path}' 2>/dev/null || true; fi")
-    script = "; ".join(lines)
-    result = bounded_capture(control.helper_args(script), data=b"", timeout=90)
-    if result.returncode != 0:
-        raise McpGrantError("Failed to clear MCP secret files from BuildControl volume")
+
+def clear_group_secrets(
+    control,
+    *,
+    compose_project: str,
+    runtime_root: Path | None = None,
+    volume_cleaner: Callable[..., None] | None = None,
+    allow_non_tmpfs_for_tests: bool = False,
+) -> None:
+    _clear_group_secrets_impl(
+        control,
+        compose_project=compose_project,
+        runtime_root=runtime_root,
+        volume_cleaner=volume_cleaner,
+        allow_non_tmpfs_for_tests=allow_non_tmpfs_for_tests,
+        fs_type_fn=_filesystem_type_for_path,
+    )
 
 
 def provision_group_secrets(
@@ -503,66 +140,19 @@ def provision_group_secrets(
     runtime_root: Path | None = None,
     forbidden_roots: Sequence[Path] = (),
     volume_writer: Callable[..., None] | None = None,
-) -> dict[str, object]:
-    """Mint per-start 256-bit MCP secrets and deliver hash-only digests to backend."""
-    writer = _default_control_private_writer if volume_writer is None else volume_writer
-    secret_dir = host_secret_dir(
-        compose_project, runtime_root=runtime_root, forbidden_roots=forbidden_roots
-    )
-    _ensure_private_dir(secret_dir.parent, "host MCP runtime parent")
-    _ensure_private_dir(secret_dir, "host MCP secret directory")
-
-    control_token = secrets.token_hex(32)
-    api_auth_token = secrets.token_hex(32)
-    gateway_token = secrets.token_hex(32)
-
-    control_sha256 = hashlib.sha256(control_token.encode("ascii")).hexdigest()
-    gateway_sha256 = hashlib.sha256(gateway_token.encode("ascii")).hexdigest()
-    api_auth_sha256 = hashlib.sha256(api_auth_token.encode("ascii")).hexdigest()
-
-    # Host-only plaintext files (0600, never mounted into containers).
-    _write_private_file(secret_dir / "control.token", (control_token + "\n").encode("ascii"), "control.token")
-    _write_private_file(secret_dir / "api-auth.token", (api_auth_token + "\n").encode("ascii"), "api-auth.token")
-
-    # Container control-volume files (backend gets SHA-256 digests for control & gateway!).
-    writer(control, BACKEND_API_AUTH_RELATIVE, (api_auth_token + "\n").encode("ascii"), dir_mode=0o700, file_mode=0o600)
-    writer(control, BACKEND_CONTROL_SHA256_RELATIVE, (control_sha256 + "\n").encode("ascii"), dir_mode=0o700, file_mode=0o600)
-    writer(control, BACKEND_GATEWAY_SHA256_RELATIVE, (gateway_sha256 + "\n").encode("ascii"), dir_mode=0o700, file_mode=0o600)
-    writer(control, FRONTEND_GATEWAY_RELATIVE, (gateway_token + "\n").encode("ascii"), dir_mode=0o750, file_mode=0o600)
-
-    # Return strictly non-secret metadata only.
-    return {
-        "schema": "fullmag.mcp-secret-delivery.v1",
-        "compose_project": compose_project,
-        "profile": MCP_PROFILE_OBSERVER_V1,
-        "control_token_sha256": control_sha256,
-        "gateway_token_sha256": gateway_sha256,
-        "api_auth_token_sha256": api_auth_sha256,
-        "backend_api_auth_file": BACKEND_API_AUTH_CONTAINER_PATH,
-        "backend_control_sha256_file": BACKEND_CONTROL_SHA256_CONTAINER_PATH,
-        "backend_gateway_sha256_file": BACKEND_GATEWAY_SHA256_CONTAINER_PATH,
-        "frontend_gateway_file": FRONTEND_GATEWAY_CONTAINER_PATH,
-    }
-
-
-def clear_group_secrets(
-    control,
-    *,
-    compose_project: str,
-    runtime_root: Path | None = None,
     volume_cleaner: Callable[..., None] | None = None,
-) -> None:
-    """Clear MCP secret/digest files from BuildControl volume and host runtime tmpfs."""
-    cleaner = _default_control_private_cleaner if volume_cleaner is None else volume_cleaner
-    relatives = (
-        BACKEND_API_AUTH_RELATIVE,
-        BACKEND_CONTROL_SHA256_RELATIVE,
-        BACKEND_GATEWAY_SHA256_RELATIVE,
-        FRONTEND_GATEWAY_RELATIVE,
+    allow_non_tmpfs_for_tests: bool = False,
+) -> dict[str, object]:
+    return _provision_group_secrets_impl(
+        control,
+        compose_project=compose_project,
+        runtime_root=runtime_root,
+        forbidden_roots=forbidden_roots,
+        volume_writer=volume_writer,
+        volume_cleaner=volume_cleaner,
+        allow_non_tmpfs_for_tests=allow_non_tmpfs_for_tests,
+        fs_type_fn=_filesystem_type_for_path,
     )
-    directories = (BACKEND_MCP_DIR_RELATIVE,)
-    cleaner(control, relatives, directories)
-    wipe_host_secrets(compose_project, runtime_root=runtime_root)
 
 
 def reconcile_off_secrets(
@@ -572,32 +162,65 @@ def reconcile_off_secrets(
     prior_mcp_profile: str = MCP_PROFILE_OFF,
     runtime_root: Path | None = None,
     volume_cleaner: Callable[..., None] | None = None,
+    allow_non_tmpfs_for_tests: bool = False,
 ) -> bool:
-    """Ensure off mode wipes host tmpfs AND any stale BuildControl volume secrets.
-
-    Clears BuildControl volume files even if host tmpfs disappeared across a
-    reboot whenever prior config used observer.v1, a custom cleaner is supplied,
-    host tmpfs still existed, or control is a real live BuildControl volume.
-    Returns True if volume cleanup ran.
-    """
-    had_host = host_secret_dir(compose_project, runtime_root=runtime_root).exists()
-    is_real_control = type(control).__name__ == "BuildControl"
-    should_clean_volume = (
-        volume_cleaner is not None
-        or had_host
-        or prior_mcp_profile == MCP_PROFILE_OBSERVER_V1
-        or is_real_control
+    return _reconcile_off_secrets_impl(
+        control,
+        compose_project=compose_project,
+        prior_mcp_profile=prior_mcp_profile,
+        runtime_root=runtime_root,
+        volume_cleaner=volume_cleaner,
+        allow_non_tmpfs_for_tests=allow_non_tmpfs_for_tests,
+        fs_type_fn=_filesystem_type_for_path,
     )
-    if should_clean_volume:
-        clear_group_secrets(
-            control,
-            compose_project=compose_project,
-            runtime_root=runtime_root,
-            volume_cleaner=volume_cleaner,
-        )
-        return True
-    wipe_host_secrets(compose_project, runtime_root=runtime_root)
-    return False
+
+
+def execute_grant_op(
+    request_doc: Mapping[str, object],
+    *,
+    backend_id: str,
+    control_socket: str = DEFAULT_CONTROL_SOCKET,
+    transport: Callable[[str, str, bytes], bytes] | None = None,
+) -> dict[str, object]:
+    send = _docker_exec_transport if transport is None else transport
+    return _execute_grant_op_impl(
+        request_doc,
+        backend_id=backend_id,
+        control_socket=control_socket,
+        transport=send,
+    )
+
+
+def decode_opaque_b64url(raw: str, label: str) -> str:
+    """Decode an unambiguous unpadded base64url UTF-8 opaque identifier."""
+    if not isinstance(raw, str) or not _B64URL_RE.fullmatch(raw):
+        raise McpGrantError(f"{label} base64url encoding is malformed or exceeds 512 chars")
+    padded = raw + "=" * (-len(raw) % 4)
+    try:
+        decoded_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        value = decoded_bytes.decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as error:
+        raise McpGrantError(f"{label} base64url payload is not valid UTF-8") from error
+    if not value or "\x00" in value or "\r" in value or "\n" in value:
+        raise McpGrantError(f"{label} decoded value must be non-empty UTF-8 without NUL/CR/LF")
+    return value
+
+
+def _resolve_opaque_arg(args, plain_attr: str, b64_attr: str, label: str) -> str:
+    plain = getattr(args, plain_attr, None)
+    encoded = getattr(args, b64_attr, None)
+    has_plain = isinstance(plain, str) and bool(plain)
+    has_b64 = isinstance(encoded, str) and bool(encoded)
+    if has_plain and has_b64:
+        raise McpGrantError(f"Specify either --{label} or --{label}-b64, not both")
+    if has_b64:
+        return decode_opaque_b64url(encoded, label)
+    if has_plain:
+        value = plain.strip()
+        if not value or "\x00" in value or "\r" in value or "\n" in value:
+            raise McpGrantError(f"{label} must be non-empty without NUL/CR/LF")
+        return value
+    raise McpGrantError(f"--{label} (or --{label}-b64) is required")
 
 
 def _container_env_map(observed: Mapping[str, object]) -> dict[str, str]:
@@ -675,177 +298,6 @@ def validate_grant_target(
     }
 
 
-def validate_rest_auth_probe_result(result: Mapping[str, object]) -> None:
-    """Fail closed unless /healthz is 200, unauthenticated /v2 is 401, and authenticated /v2 is 200."""
-    if not isinstance(result, Mapping):
-        raise McpGrantError("Invalid REST authentication probe payload")
-    if result.get("ok") is True and result.get("unauth_status") == 401 and result.get("auth_status") == 200:
-        return
-    reason = str(result.get("reason") or "unknown")
-    unauth = result.get("unauth_status")
-    auth = result.get("auth_status")
-    if unauth != 401 and reason == "rest_auth_not_enforced":
-        raise McpGrantError(
-            f"Backend REST API accepted or mishandled unauthenticated request (status={unauth}); "
-            "refusing MCP grant operation without active REST authentication"
-        )
-    if auth != 200 and reason == "rest_auth_rejected":
-        raise McpGrantError(
-            f"Backend REST API rejected authenticated probe (status={auth}); "
-            "verify active REST authentication configuration"
-        )
-    raise McpGrantError(
-        f"Backend REST authentication connectivity preflight failed: {reason} "
-        f"(healthz={result.get('healthz_status')}, unauth={unauth}, auth={auth})"
-    )
-
-
-def probe_rest_auth_connectivity(backend_id: str) -> dict[str, object]:
-    from docker_build_control import docker_capture
-
-    proc = docker_capture(
-        "exec",
-        backend_id,
-        "/usr/local/bin/python3",
-        "-B",
-        "-c",
-        _REST_AUTH_PROBE_SCRIPT,
-        timeout=15,
-    )
-    try:
-        doc = json.loads(proc.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as error:
-        raise McpGrantError("Malformed REST authentication connectivity probe output") from error
-    validate_rest_auth_probe_result(doc)
-    return doc
-
-
-def container_client_roundtrip(
-    payload: bytes,
-    *,
-    socket_path: Path = Path(DEFAULT_CONTROL_SOCKET),
-    timeout: float = CONTROL_SOCKET_TIMEOUT_SECONDS,
-) -> bytes:
-    """Trusted guest client: validate Unix socket security and run one NDJSON RPC."""
-    if not isinstance(payload, (bytes, bytearray)):
-        raise McpGrantError("Control request payload must be bytes")
-    raw = bytes(payload)
-    if not raw.endswith(b"\n"):
-        raw += b"\n"
-    if len(raw) > MAX_CONTROL_REQUEST_BYTES:
-        raise McpGrantError("Control request exceeds 8 KiB wire limit")
-
-    path = Path(socket_path)
-    _assert_no_symlinks(path, "MCP control socket")
-    parent = path.parent
-    try:
-        parent_st = parent.lstat()
-    except OSError as error:
-        raise McpGrantError(f"MCP control socket directory unavailable: {error}") from error
-    if not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode):
-        raise McpGrantError("MCP control socket parent is not a directory")
-    if hasattr(os, "geteuid") and parent_st.st_uid != os.geteuid():
-        raise McpGrantError("MCP control socket directory has wrong owner")
-    if stat.S_IMODE(parent_st.st_mode) != 0o700:
-        raise McpGrantError("MCP control socket directory must have mode 0700")
-
-    try:
-        sock_st = path.lstat()
-    except OSError as error:
-        raise McpGrantError(f"MCP control socket unavailable: {error}") from error
-    if stat.S_ISLNK(sock_st.st_mode):
-        raise McpGrantError("MCP control socket must not be a symlink")
-    if not stat.S_ISSOCK(sock_st.st_mode):
-        raise McpGrantError("MCP control socket path is not a Unix domain socket")
-    if hasattr(os, "geteuid") and sock_st.st_uid != os.geteuid():
-        raise McpGrantError("MCP control socket has wrong owner")
-    if stat.S_IMODE(sock_st.st_mode) != 0o600:
-        raise McpGrantError("MCP control socket must have mode 0600")
-
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(timeout)
-    try:
-        client.connect(str(path))
-        client.sendall(raw)
-        buf = bytearray()
-        while len(buf) <= MAX_CONTROL_RESPONSE_BYTES:
-            chunk = client.recv(4096)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if b"\n" in chunk:
-                break
-    except OSError as error:
-        raise McpGrantError(f"MCP control socket communication failed: {error}") from error
-    finally:
-        client.close()
-
-    if not buf:
-        raise McpGrantError("MCP control socket returned empty response")
-    if len(buf) > MAX_CONTROL_RESPONSE_BYTES:
-        raise McpGrantError("MCP control socket response exceeded 64 KiB wire limit")
-    line = bytes(buf).split(b"\n", 1)[0]
-    return line + b"\n"
-
-
-def _docker_exec_transport(backend_id: str, control_socket: str, payload: bytes) -> bytes:
-    from docker_dev_host import docker_argv
-
-    argv = [
-        *docker_argv("exec"),
-        "-i",
-        "--user",
-        "65532:65532",
-        backend_id,
-        "/usr/local/bin/python3",
-        "-B",
-        "/opt/fullmag/source/scripts/docker_mcp_grants.py",
-        "--container-client",
-        "--socket",
-        control_socket,
-    ]
-    proc = subprocess.run(
-        argv,
-        input=payload,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=15,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()[-512:]
-        raise McpGrantError(f"Container MCP grant client failed (rc={proc.returncode}): {detail}")
-    return proc.stdout
-
-
-def execute_grant_op(
-    request_doc: Mapping[str, object],
-    *,
-    backend_id: str,
-    control_socket: str = DEFAULT_CONTROL_SOCKET,
-    transport: Callable[[str, str, bytes], bytes] | None = None,
-) -> dict[str, object]:
-    """Send one v1 NDJSON grant request over stdin to backend's Unix control socket."""
-    payload = (
-        json.dumps(request_doc, ensure_ascii=False, separators=(",", ":")) + "\n"
-    ).encode("utf-8")
-    if len(payload) > MAX_CONTROL_REQUEST_BYTES:
-        raise McpGrantError("Control request exceeds 8 KiB wire limit")
-    send = _docker_exec_transport if transport is None else transport
-    raw_resp = send(backend_id, control_socket, payload)
-    try:
-        resp = json.loads(raw_resp.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as error:
-        raise McpGrantError("MCP control socket returned malformed JSON") from error
-    if not isinstance(resp, dict):
-        raise McpGrantError("MCP control socket response must be a JSON object")
-    if resp.get("ok") is not True:
-        code = resp.get("code", "unknown")
-        message = resp.get("message", "control request rejected")
-        raise McpGrantError(f"MCP control error ({code}): {message}")
-    return resp
-
-
 def deliver_issued_token(
     response_doc: Mapping[str, object],
     *,
@@ -921,7 +373,7 @@ def _parse_ttl(raw: int | str | None) -> int | None:
 def _resolve_live_grant_context(args) -> tuple[dict[str, str], str, tuple[Path, ...]]:
     import fullmag_storage as storage
     import docker_mcp_checks as mcp_checks
-    from docker_build_control import BuildControl, require_host
+    from docker_build_control import BuildControl, require_host, toolchain_configuration
     from docker_compose_identity import compose_project_identity
 
     require_host()
@@ -929,7 +381,14 @@ def _resolve_live_grant_context(args) -> tuple[dict[str, str], str, tuple[Path, 
     layout = storage.resolve_layout(selected, "docker-all-gpu")
     identity = compose_project_identity(layout)
     registry_record = mcp_checks._read_worktree_registry_record(layout)
-    control = BuildControl(identity["project_name"], identity=identity)
+    # B01: Construct real BuildControl(identity, base_helper_image) sharing P00's
+    # pinned toolchain helper lookup (read-only selection, never calls prepare()).
+    control = mcp_checks.resolve_existing_group_control(
+        selected,
+        identity,
+        toolchain_config_fn=toolchain_configuration,
+        build_control_cls=BuildControl,
+    )
     observed = mcp_checks._select_backend_container(control)
     target = validate_grant_target(
         identity,
@@ -958,9 +417,7 @@ def run_grant_action(action: str, args) -> dict[str, object]:
     def _execute() -> dict[str, object]:
         target, control_token, forbidden = _resolve_live_grant_context(args)
         if action == "mcp-grant-preview":
-            session_id = str(getattr(args, "session_id", "")).strip()
-            if not session_id:
-                raise McpGrantError("--session-id is required for mcp-grant-preview")
+            session_id = _resolve_opaque_arg(args, "session_id", "session_id_b64", "session-id")
             req: dict[str, object] = {
                 "v": CONTROL_WIRE_VERSION,
                 "control_token": control_token,
@@ -987,18 +444,24 @@ def run_grant_action(action: str, args) -> dict[str, object]:
             token_out_fd = getattr(args, "token_out_fd", None)
             if (token_out_file is None) == (token_out_fd is None):
                 raise McpGrantError("mcp-grant-issue requires exactly one of --token-out-file or --token-out-fd")
+            session_id = _resolve_opaque_arg(args, "session_id", "session_id_b64", "session-id")
+            session_epoch = _resolve_opaque_arg(
+                args, "expected_session_epoch", "expected_session_epoch_b64", "expected-session-epoch"
+            )
+            scope_epoch = _resolve_opaque_arg(
+                args, "expected_request_scope_epoch", "expected_request_scope_epoch_b64", "expected-request-scope-epoch"
+            )
             req = {
                 "v": CONTROL_WIRE_VERSION,
                 "control_token": control_token,
                 "op": "issue",
                 "principal_id": str(args.principal_id).strip(),
-                "session_id": str(args.session_id).strip(),
+                "session_id": session_id,
                 "expected_api_instance_id": str(args.expected_api_instance_id).strip(),
-                "expected_session_epoch": str(args.expected_session_epoch).strip(),
-                "expected_request_scope_epoch": str(args.expected_request_scope_epoch).strip(),
+                "expected_session_epoch": session_epoch,
+                "expected_request_scope_epoch": scope_epoch,
             }
-            for key in ("principal_id", "session_id", "expected_api_instance_id",
-                        "expected_session_epoch", "expected_request_scope_epoch"):
+            for key in ("principal_id", "expected_api_instance_id"):
                 if not req[key]:
                     raise McpGrantError(f"{key} must be non-empty")
             preview_id = getattr(args, "preview_id", None)
@@ -1015,12 +478,36 @@ def run_grant_action(action: str, args) -> dict[str, object]:
                 backend_id=target["backend_id"],
                 control_socket=target["control_socket"],
             )
-            return deliver_issued_token(
-                resp,
-                token_out_file=Path(token_out_file) if token_out_file is not None else None,
-                token_out_fd=token_out_fd,
-                forbidden_roots=forbidden,
-            )
+            try:
+                return deliver_issued_token(
+                    resp,
+                    token_out_file=Path(token_out_file) if token_out_file is not None else None,
+                    token_out_fd=token_out_fd,
+                    forbidden_roots=forbidden,
+                )
+            except Exception as delivery_error:
+                # R05: Auto-revoke a freshly minted grant if token delivery fails.
+                grant_obj = resp.get("grant")
+                grant_id = grant_obj.get("grant_id") if isinstance(grant_obj, Mapping) else None
+                revoke_note = "grant_id unavailable for auto-revoke"
+                if isinstance(grant_id, str) and grant_id:
+                    try:
+                        execute_grant_op(
+                            {
+                                "v": CONTROL_WIRE_VERSION,
+                                "control_token": control_token,
+                                "op": "revoke",
+                                "grant_id": grant_id,
+                            },
+                            backend_id=target["backend_id"],
+                            control_socket=target["control_socket"],
+                        )
+                        revoke_note = f"fresh grant {grant_id} automatically revoked"
+                    except Exception as revoke_error:
+                        revoke_note = f"WARNING: auto-revoke of grant {grant_id} failed ({revoke_error})"
+                raise McpGrantError(
+                    f"Bearer token delivery failed ({delivery_error}); {revoke_note}"
+                ) from delivery_error
 
         if action == "mcp-grant-list":
             req = {
@@ -1058,25 +545,6 @@ def run_grant_action(action: str, args) -> dict[str, object]:
         raise McpGrantError(f"Unsupported grant action: {action!r}")
 
     return _execute()
-
-
-def _container_client_main(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(description="Trusted container-side MCP Unix control client")
-    parser.add_argument("--container-client", action="store_true", required=True)
-    parser.add_argument("--socket", default=DEFAULT_CONTROL_SOCKET)
-    args = parser.parse_args(argv)
-    try:
-        payload = sys.stdin.buffer.read(MAX_CONTROL_REQUEST_BYTES + 1)
-        if len(payload) > MAX_CONTROL_REQUEST_BYTES:
-            raise McpGrantError("stdin request exceeds 8 KiB wire limit")
-        response = container_client_roundtrip(payload, socket_path=Path(args.socket))
-        sys.stdout.buffer.write(response)
-        sys.stdout.buffer.flush()
-        return 0
-    except McpGrantError as error:
-        # Never echo stdin payload or secret tokens in stderr.
-        print(f"mcp-control-client: {error}", file=sys.stderr)
-        return 2
 
 
 if __name__ == "__main__":

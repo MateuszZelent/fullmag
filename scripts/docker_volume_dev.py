@@ -3338,6 +3338,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         import docker_mcp_grants as mcp_grants
         mcp_profile = mcp_grants.validate_mcp_profile(getattr(args, "mcp_profile", None))
         mcp_grants.apply_mcp_compose_environment(document, mcp_profile=mcp_profile, port=args.port)
+        provisioned_mcp_secrets = False
         if mcp_profile == mcp_grants.MCP_PROFILE_OBSERVER_V1:
             forbidden = [selected, Path(str(layout["storage_root"]))]
             if isinstance(layout.get("repo_root"), str) and layout["repo_root"]:
@@ -3347,6 +3348,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 compose_project=control.project,
                 forbidden_roots=tuple(forbidden),
             )
+            provisioned_mcp_secrets = True
             operation["receipt"]["mcp_profile"] = mcp_profile
             operation["receipt"]["mcp_secret_delivery"] = mcp_secret_meta
         else:
@@ -3359,13 +3361,24 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 compose_project=control.project,
                 prior_mcp_profile=prior_mcp,
             )
-        control.write(operation["root"] + "/compose.json", document)
-        operation["receipt"].update(state="starting-services", state_root=str(state),
-            frontend_volume=frontend_volume, backend_volumes=cache["volume_names"])
-        _revalidate_helper_source_binding(helper_source_binding, selected)
-        backend_id, frontend_id = _start_compose_services(
-            control, operation, document, headless=headless,
-        )
+        try:
+            control.write(operation["root"] + "/compose.json", document)
+            operation["receipt"].update(state="starting-services", state_root=str(state),
+                frontend_volume=frontend_volume, backend_volumes=cache["volume_names"])
+            _revalidate_helper_source_binding(helper_source_binding, selected)
+            backend_id, frontend_id = _start_compose_services(
+                control, operation, document, headless=headless,
+            )
+        except Exception:
+            if provisioned_mcp_secrets:
+                try:
+                    mcp_grants.clear_group_secrets(control, compose_project=control.project)
+                except Exception as cleanup_error:
+                    print(
+                        f"docker-dev: WARNING failed to compensate MCP secrets after start error: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+            raise
         import docker_backend_volume_cache as backend_cache
         backend_cache.validate_container(json.loads(docker_text("inspect", backend_id))[0], cache)
         if os.name != "nt":

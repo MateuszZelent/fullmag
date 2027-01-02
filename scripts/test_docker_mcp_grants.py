@@ -209,7 +209,7 @@ class SecretProvisioningTests(unittest.TestCase):
             removed_paths.extend(relatives)
             removed_paths.extend(directories)
 
-        with tempfile.TemporaryDirectory(prefix="fullmag-xdg-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="fullmag-xdg-", dir="/tmp") as tmpdir:
             runtime_root = Path(tmpdir)
             project = "fullmag-worktree-fullmag-mcp-observer-ad9570eec15b0730"
             fake_control = SimpleNamespace(project=project, volume="vol-test")
@@ -958,6 +958,304 @@ class JustShellBoundaryMcpTests(unittest.TestCase):
                 res_inj = self._dispatch(bad_cmd)
                 self.assertEqual(res_inj.returncode, 2)
                 self.assertNotIn("injected", res_inj.stdout)
+
+    def test_r06_utf8_opaque_session_and_epoch_roundtrip_via_just_and_b64(self):
+        import base64
+        import docker_mcp_grants as grants
+
+        session_id = "badanie/żółć:v1@α"
+        session_epoch = "badanie/żółć:v1@α@1735689600000"
+        scope_epoch = "550e8400-e29b-41d4-a716-446655440000:7"
+        b64 = lambda s: base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+        just_bin = shutil.which("just")
+        if just_bin is not None:
+            dry_b64 = subprocess.run(
+                [
+                    just_bin, "--justfile", str(REPO_ROOT / "justfile"), "--dry-run",
+                    "mcp-grant-issue", "/selected/wt", b64(session_id), "codex",
+                    "550e8400-e29b-41d4-a716-446655440000", b64(session_epoch), b64(scope_epoch),
+                    "/tmp/tok", "prev-1", "900", "session.read", "b64",
+                ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(dry_b64.returncode, 0, dry_b64.stderr)
+            recipe_b64 = dry_b64.stderr.strip()
+
+            dry_plain = subprocess.run(
+                [
+                    just_bin, "--justfile", str(REPO_ROOT / "justfile"), "--dry-run",
+                    "mcp-grant-issue", "/selected/wt", session_id, "codex",
+                    "550e8400-e29b-41d4-a716-446655440000", session_epoch, scope_epoch,
+                    "/tmp/tok", "prev-1", "900", "session.read",
+                ],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(dry_plain.returncode, 0, dry_plain.stderr)
+            recipe_plain = dry_plain.stderr.strip()
+        else:
+            recipe_b64 = (
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-issue '
+                f"--source-root '/selected/wt' --session-id-b64 '{b64(session_id)}' --principal-id 'codex' "
+                f"--expected-api-instance-id '550e8400-e29b-41d4-a716-446655440000' "
+                f"--expected-session-epoch-b64 '{b64(session_epoch)}' "
+                f"--expected-request-scope-epoch-b64 '{b64(scope_epoch)}' "
+                "--token-out-file '/tmp/tok' --preview-id 'prev-1' --ttl-seconds '900' --permissions 'session.read'"
+            )
+            recipe_plain = (
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-issue '
+                f"--source-root '/selected/wt' --session-id '{session_id}' --principal-id 'codex' "
+                "--expected-api-instance-id '550e8400-e29b-41d4-a716-446655440000' "
+                f"--expected-session-epoch '{session_epoch}' "
+                f"--expected-request-scope-epoch '{scope_epoch}' "
+                "--token-out-file '/tmp/tok' --preview-id 'prev-1' --ttl-seconds '900' --permissions 'session.read'"
+            )
+
+        res_b64 = self._dispatch(recipe_b64)
+        self.assertEqual(res_b64.returncode, 0, res_b64.stderr)
+        argv_b64 = json.loads(res_b64.stdout)
+        self.assertIn("--session-id-b64", argv_b64)
+        self.assertEqual(grants.decode_opaque_b64url(argv_b64[argv_b64.index("--session-id-b64") + 1], "session_id"), session_id)
+        self.assertEqual(
+            grants.decode_opaque_b64url(argv_b64[argv_b64.index("--expected-session-epoch-b64") + 1], "expected_session_epoch"),
+            session_epoch,
+        )
+
+        res_plain = self._dispatch(recipe_plain)
+        self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+        argv_plain = json.loads(res_plain.stdout)
+        self.assertEqual(argv_plain[argv_plain.index("--session-id") + 1], session_id)
+        self.assertEqual(argv_plain[argv_plain.index("--expected-session-epoch") + 1], session_epoch)
+
+        # Backticks must also be rejected in plain-mode shell dispatch.
+        recipe_backtick = (
+            'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-preview '
+            "--source-root '/selected/wt' --session-id 'bad`id`session'"
+        )
+        res_bt = self._dispatch(recipe_backtick)
+        self.assertEqual(res_bt.returncode, 2, res_bt.stderr)
+
+
+class AuditRemediationGrantFlowTests(unittest.TestCase):
+    def test_b01_real_run_grant_action_uses_real_build_control_for_all_four_ops(self):
+        import docker_mcp_grants as grants
+        import docker_mcp_checks as mcp_checks
+        import docker_build_control as dbc
+        import docker_dev_codegen as codegen
+        import docker_engine_inventory as dei
+        import fullmag_storage as storage
+
+        identity = {
+            **_fake_identity(source_root=str(REPO_ROOT)),
+            "network_name": "fullmag-worktree-fullmag-mcp-observer-ad9570eec15b0730_fullmag",
+            "registered_name": "fullmag-mcp-observer-ad9570eec15b0730",
+        }
+        backend_doc = _fake_backend_container(identity)
+        registry = _fake_registry(identity)
+        control_token = "c" * 64
+        issued_bearer = "fmmcp_obs1_" + ("Z" * 43)
+        seen_ops: list[dict] = []
+
+        def fake_transport(backend_id: str, control_socket: str, payload: bytes) -> bytes:
+            req = json.loads(payload.decode("utf-8"))
+            seen_ops.append(req)
+            op = req["op"]
+            if op == "preview":
+                return (json.dumps({"ok": True, "preview": {"preview_id": "p-1", "session_id": req["session_id"]}}) + "\n").encode()
+            if op == "issue":
+                return (json.dumps({"ok": True, "grant": {"grant_id": "g-1"}, "bearer_token": issued_bearer}) + "\n").encode()
+            if op == "list":
+                return (json.dumps({"ok": True, "api_instance_id": "inst-1", "grants": []}) + "\n").encode()
+            if op == "revoke":
+                return (json.dumps({"ok": True, "revoked_grant_ids": ["g-1"]}) + "\n").encode()
+            raise AssertionError(f"unexpected op: {op}")
+
+        def fake_docker_capture(*cmd, **kwargs):
+            if cmd[:2] == ("ps", "--all"):
+                return subprocess.CompletedProcess(cmd, 0, (backend_doc["Id"] + "\n").encode(), b"")
+            if cmd[:2] == ("volume", "inspect"):
+                vol_doc = [{
+                    "Driver": "local",
+                    "Options": None,
+                    "Labels": {
+                        "com.fullmag.compose.project": identity["project_name"],
+                        "com.fullmag.toolchain.control.schema": "fullmag.docker-toolchain-control.v1",
+                        "com.fullmag.toolchain.control.project": identity["project_name"],
+                        "com.fullmag.toolchain.control.mount": "/opt/fullmag/control",
+                    },
+                }]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(vol_doc).encode(), b"")
+            if cmd[0] == "exec":
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    json.dumps({"ok": True, "healthz_status": 200, "unauth_status": 401, "auth_status": 200, "reason": "ok"}).encode(),
+                    b"",
+                )
+            raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+        import docker_control_namespace as dcn
+        with tempfile.TemporaryDirectory(prefix="fmmcp-b01-", dir="/tmp") as tmpdir:
+            tmp_path = Path(tmpdir)
+            secret_dir = grants.host_secret_dir(identity["project_name"], runtime_root=tmp_path)
+            secret_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            secret_dir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(secret_dir, 0o700)
+            (secret_dir / "control.token").write_text(control_token + "\n", encoding="ascii")
+            os.chmod(secret_dir / "control.token", 0o600)
+            token_out = tmp_path / "out.token"
+
+            layout = {
+                "storage_root": "/mnt/wsl/fake-storage",
+                "repo_root": str(REPO_ROOT),
+                "worktree_id": identity["worktree_id"],
+            }
+            fake_toolchain = {
+                "services": {
+                    "fem-gpu-toolchain": {
+                        "build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}
+                    }
+                }
+            }
+
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(tmp_path)}, clear=False), \
+                    mock.patch.object(dei, "managed_engine", side_effect=lambda fn: fn), \
+                    mock.patch.object(dbc, "require_host"), \
+                    mock.patch.object(dbc, "toolchain_configuration", return_value=fake_toolchain), \
+                    mock.patch.object(dbc, "docker_capture", side_effect=fake_docker_capture), \
+                    mock.patch.object(dcn, "docker_capture", side_effect=fake_docker_capture), \
+                    mock.patch.object(dcn, "_raw", return_value=None), \
+                    mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                    mock.patch.object(codegen, "_inspect", return_value=backend_doc), \
+                    mock.patch.object(storage, "resolve_layout", return_value=layout), \
+                    mock.patch("docker_compose_identity.compose_project_identity", return_value=identity), \
+                    mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry), \
+                    mock.patch.object(grants, "_docker_exec_transport", side_effect=fake_transport):
+                # Real BuildControl constructor executes inside run_grant_action for all 4 ops!
+                prev = grants.run_grant_action(
+                    "mcp-grant-preview",
+                    SimpleNamespace(source_root=REPO_ROOT, session_id="s1", principal_id="codex", ttl_seconds=600, permissions="session.read"),
+                )
+                self.assertTrue(prev["ok"])
+                issued = grants.run_grant_action(
+                    "mcp-grant-issue",
+                    SimpleNamespace(
+                        source_root=REPO_ROOT, session_id="s1", principal_id="codex",
+                        expected_api_instance_id="inst-1", expected_session_epoch="s1@1",
+                        expected_request_scope_epoch="inst-1:1", preview_id="p-1",
+                        ttl_seconds=600, permissions="session.read",
+                        token_out_file=token_out, token_out_fd=None,
+                    ),
+                )
+                self.assertNotIn("bearer_token", issued)
+                self.assertEqual(token_out.read_text(encoding="ascii").strip(), issued_bearer)
+                listed = grants.run_grant_action("mcp-grant-list", SimpleNamespace(source_root=REPO_ROOT))
+                self.assertTrue(listed["ok"])
+                revoked = grants.run_grant_action(
+                    "mcp-grant-revoke",
+                    SimpleNamespace(source_root=REPO_ROOT, grant_id="g-1", all=False),
+                )
+                self.assertEqual(revoked["revoked_grant_ids"], ["g-1"])
+            self.assertEqual([op["op"] for op in seen_ops], ["preview", "issue", "list", "revoke"])
+
+    def test_r05_tmpfs_guard_cleanup_errors_compensation_and_issue_auto_revoke(self):
+        import docker_mcp_grants as grants
+
+        # 1. Non-tmpfs host secret dir rejected fail-closed on provisioning/default,
+        # while cleanup/off-reconciliation paths succeed cleanly on non-tmpfs hosts.
+        with tempfile.TemporaryDirectory(prefix="fmmcp-ext4-", dir="/tmp") as ext4_dir:
+            ext4_root = Path(ext4_dir)
+            with mock.patch.object(grants, "_filesystem_type_for_path", return_value="ext4"):
+                with self.assertRaisesRegex(grants.McpGrantError, "tmpfs"):
+                    grants.host_secret_dir("fullmag-worktree-test", runtime_root=ext4_root)
+                with self.assertRaisesRegex(grants.McpGrantError, "tmpfs"):
+                    grants.provision_group_secrets(
+                        SimpleNamespace(project="fullmag-worktree-test", volume="v-ext4"),
+                        compose_project="fullmag-worktree-test",
+                        runtime_root=ext4_root,
+                    )
+                # Cleanup/off paths must not break normal `mcp_profile=off` or `retire_stopped` on ext4 hosts.
+                grants.wipe_host_secrets("fullmag-worktree-test", runtime_root=ext4_root)
+                cleaned_ext4: list[str] = []
+                did_clean = grants.reconcile_off_secrets(
+                    SimpleNamespace(project="fullmag-worktree-test", volume="v-ext4"),
+                    compose_project="fullmag-worktree-test",
+                    prior_mcp_profile=grants.MCP_PROFILE_OFF,
+                    runtime_root=ext4_root,
+                    volume_cleaner=lambda _c, rels, dirs: cleaned_ext4.extend([*rels, *dirs]),
+                )
+                self.assertTrue(did_clean)
+                self.assertIn("backend/mcp/api-auth.token", cleaned_ext4)
+
+        # 2. wipe_host_secrets never swallows OSError on unlink failure.
+        with tempfile.TemporaryDirectory(prefix="fmmcp-wipe-", dir="/tmp") as tmpdir:
+            tmp_path = Path(tmpdir)
+            sdir = grants.host_secret_dir("fullmag-worktree-wipe", runtime_root=tmp_path)
+            sdir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            sdir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(sdir, 0o700)
+            tok = sdir / "control.token"
+            tok.write_text(("a" * 64) + "\n", encoding="ascii")
+            os.chmod(tok, 0o600)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(grants.McpGrantError, "wipe"):
+                    grants.wipe_host_secrets("fullmag-worktree-wipe", runtime_root=tmp_path)
+
+        # 3. Partial provision_group_secrets failure compensates both host files and volume files.
+        written: list[str] = []
+        cleaned: list[str] = []
+
+        def flaky_writer(_control, rel: str, data: bytes, *, dir_mode: int, file_mode: int):
+            if rel == "frontend/mcp-gateway.token":
+                raise grants.McpGrantError("simulated volume write failure")
+            written.append(rel)
+
+        with tempfile.TemporaryDirectory(prefix="fmmcp-comp-", dir="/tmp") as tmpdir:
+            tmp_path = Path(tmpdir)
+            with self.assertRaisesRegex(grants.McpGrantError, "simulated volume write failure"):
+                grants.provision_group_secrets(
+                    SimpleNamespace(project="p-comp", volume="v-comp"),
+                    compose_project="p-comp",
+                    runtime_root=tmp_path,
+                    volume_writer=flaky_writer,
+                    volume_cleaner=lambda _c, rels, dirs: cleaned.extend([*rels, *dirs]),
+                )
+            self.assertEqual(len(written), 3)
+            self.assertIn("backend/mcp/api-auth.token", cleaned)
+            self.assertFalse(grants.host_secret_dir("p-comp", runtime_root=tmp_path).exists())
+
+        # 4. Auto-revoke freshly issued grant when writing to --token-out-file fails!
+        sent_ops: list[dict] = []
+        issued_bearer = "fmmcp_obs1_" + ("Q" * 43)
+
+        def auto_revoke_transport(_bid: str, _sock: str, payload: bytes) -> bytes:
+            req = json.loads(payload.decode("utf-8"))
+            sent_ops.append(req)
+            if req["op"] == "issue":
+                return (json.dumps({"ok": True, "grant": {"grant_id": "g-orphan-1"}, "bearer_token": issued_bearer}) + "\n").encode()
+            if req["op"] == "revoke":
+                return (json.dumps({"ok": True, "revoked_grant_ids": [req["grant_id"]]}) + "\n").encode()
+            raise AssertionError(f"unexpected op: {req}")
+
+        with mock.patch.object(
+            grants, "_resolve_live_grant_context",
+            return_value=({"backend_id": "a" * 64, "control_socket": "/tmp/fullmag-mcp/ctl.sock", "compose_project": "p"}, "c" * 64, (REPO_ROOT,)),
+        ), mock.patch("docker_engine_inventory.managed_engine", side_effect=lambda fn: fn), \
+                mock.patch.object(grants, "_docker_exec_transport", side_effect=auto_revoke_transport):
+            with self.assertRaises(grants.McpGrantError) as ctx:
+                grants.run_grant_action(
+                    "mcp-grant-issue",
+                    SimpleNamespace(
+                        source_root=REPO_ROOT, session_id="s1", principal_id="codex",
+                        expected_api_instance_id="inst-1", expected_session_epoch="s1@1",
+                        expected_request_scope_epoch="inst-1:1", preview_id=None,
+                        ttl_seconds=600, permissions="session.read",
+                        # Forbidden repo root causes delivery failure AFTER issue!
+                        token_out_file=REPO_ROOT / "forbidden.token", token_out_fd=None,
+                    ),
+                )
+            self.assertNotIn(issued_bearer, str(ctx.exception))
+            self.assertEqual([op["op"] for op in sent_ops], ["issue", "revoke"])
+            self.assertEqual(sent_ops[1]["grant_id"], "g-orphan-1")
 
 
 if __name__ == "__main__":

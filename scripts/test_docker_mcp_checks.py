@@ -733,6 +733,421 @@ class VolumeReportAndExecutionTests(unittest.TestCase):
                 self.assertEqual(report["report_location"]["storage"], "docker_control_volume")
 
 
+class AuditRemediationProbeAndManifestTests(unittest.TestCase):
+    def _run_embedded_quiescence_probe(
+        self,
+        *,
+        server_port: int,
+        env_overrides: dict[str, str],
+    ) -> dict:
+        script = mcp_checks._QUIESCENCE_PROBE_SCRIPT.replace(
+            "http://127.0.0.1:8081", f"http://127.0.0.1:{server_port}"
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("FULLMAG_")
+        }
+        env.update(env_overrides)
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"probe crashed: stderr={res.stderr!r}")
+        return json.loads(res.stdout)
+
+    def test_embedded_quiescence_probe_executes_with_auth_token_file_200_and_401(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        expected_token = "a1b2c3d4" * 8
+        queue_payload = {
+            "schema_version": "compute_queue.v1",
+            "revision": "rev-empty-1",
+            "items": [],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "ok", "service": "fullmag-api"}).encode())
+                    return
+                if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"code":"unauthorized"}')
+                    return
+                self.send_response(200)
+                self.end_headers()
+                if self.path == "/v2/platform/health":
+                    self.wfile.write(json.dumps({"status": "ok", "active_session": False}).encode())
+                elif self.path == "/v2/platform/compute/queue":
+                    self.wfile.write(json.dumps(queue_payload).encode())
+                else:
+                    self.wfile.write(b"{}")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="fmmcp-qprobe-") as tmpdir:
+                root = Path(tmpdir)
+                tok_file = root / "api-auth.token"
+                tok_file.write_text(expected_token + "\n", encoding="ascii")
+                os.chmod(tok_file, 0o600)
+                ledger_dir = root / "ledger"
+                ledger_dir.mkdir()
+                (ledger_dir / "HOST_RESOURCE_LEDGER.json").write_text('{"reservations": []}', encoding="utf-8")
+                runs_dir = root / "runs"
+
+                # 1. Valid 0600 token file -> HTTP 200 quiescent
+                doc_ok = self._run_embedded_quiescence_probe(
+                    server_port=server.server_port,
+                    env_overrides={
+                        "FULLMAG_API_AUTH_TOKEN_FILE": str(tok_file),
+                        "FULLMAG_HOST_LEDGER_ROOT": str(ledger_dir),
+                        "FULLMAG_RUNS_ROOT": str(runs_dir),
+                    },
+                )
+                self.assertIsNone(doc_ok["probe_error"])
+                self.assertEqual(doc_ok["api_health"], "ok")
+                self.assertEqual(doc_ok["phase"], "api-live")
+                self.assertEqual(doc_ok["active_queue_items"], 0)
+                self.assertEqual(doc_ok["active_reservations"], 0)
+                self.assertEqual(doc_ok["active_local_leases"], 0)
+                self.assertNotIn(expected_token, json.dumps(doc_ok))
+
+                # 2. Wrong token in 0600 file -> HTTP 401 -> probe_error fails closed
+                tok_file.write_text(("f" * 64) + "\n", encoding="ascii")
+                os.chmod(tok_file, 0o600)
+                doc_401 = self._run_embedded_quiescence_probe(
+                    server_port=server.server_port,
+                    env_overrides={
+                        "FULLMAG_API_AUTH_TOKEN_FILE": str(tok_file),
+                        "FULLMAG_HOST_LEDGER_ROOT": str(ledger_dir),
+                        "FULLMAG_RUNS_ROOT": str(runs_dir),
+                    },
+                )
+                self.assertIsNotNone(doc_401["probe_error"])
+                self.assertIn("401", doc_401["probe_error"])
+                identity = _sample_identity()
+                backend_doc = _sample_backend_document(identity)
+                control = mock.MagicMock()
+                with self.assertRaisesRegex(BuildControlError, "failed closed"):
+                    mcp_checks.admit_backend_state(
+                        backend_doc, control, execution_kind="compiled",
+                        quiescence_probe=lambda _bid: doc_401,
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_embedded_quiescence_probe_blocks_real_compute_queue_v1_ledger_and_preparation_leases(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        queue_state = {
+            "payload": {
+                "schema_version": "compute_queue.v1",
+                "revision": "rev-1",
+                "items": [
+                    {
+                        "item_id": "item-1",
+                        "project_id": "proj-1",
+                        "run_id": "run-1",
+                        "accepted_at": "2027-01-02T00:00:00Z",
+                        "scheduling_priority": 0,
+                        "state": "pending_materialization",
+                    },
+                    {
+                        "item_id": "item-2",
+                        "project_id": "proj-1",
+                        "run_id": "run-2",
+                        "accepted_at": "2027-01-02T00:00:01Z",
+                        "scheduling_priority": 0,
+                        "state": "accepted",
+                    },
+                ],
+            }
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                if self.path == "/healthz":
+                    self.wfile.write(json.dumps({"status": "ok", "service": "fullmag-api"}).encode())
+                elif self.path == "/v2/platform/health":
+                    self.wfile.write(json.dumps({"status": "ok", "active_session": False}).encode())
+                elif self.path == "/v2/platform/compute/queue":
+                    self.wfile.write(json.dumps(queue_state["payload"]).encode())
+                else:
+                    self.wfile.write(b"{}")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="fmmcp-b03-") as tmpdir:
+                root = Path(tmpdir)
+                ledger_dir = root / "ledger"
+                ledger_dir.mkdir()
+                (ledger_dir / "HOST_RESOURCE_LEDGER.json").write_text('{"reservations": []}', encoding="utf-8")
+                runs_dir = root / "runs"
+
+                # 1. Real compute_queue.v1 pre-worker states (`pending_materialization`, `accepted`) MUST block!
+                doc_queue = self._run_embedded_quiescence_probe(
+                    server_port=server.server_port,
+                    env_overrides={
+                        "FULLMAG_HOST_LEDGER_ROOT": str(ledger_dir),
+                        "FULLMAG_RUNS_ROOT": str(runs_dir),
+                    },
+                )
+                self.assertEqual(doc_queue["active_queue_items"], 2)
+                identity = _sample_identity()
+                backend_doc = _sample_backend_document(identity)
+                control = mock.MagicMock()
+                with self.assertRaisesRegex(BuildControlError, "queue"):
+                    mcp_checks.admit_backend_state(
+                        backend_doc, control, execution_kind="compiled",
+                        quiescence_probe=lambda _bid: doc_queue,
+                    )
+
+                # Clear queue; verify FULLMAG_HOST_LEDGER_ROOT active reservation blocks!
+                queue_state["payload"] = {
+                    "schema_version": "compute_queue.v1",
+                    "revision": "rev-empty",
+                    "items": [],
+                }
+                (ledger_dir / "HOST_RESOURCE_LEDGER.json").write_text(
+                    json.dumps({"reservations": [{"reservation_id": "r1", "state": "committed"}]}),
+                    encoding="utf-8",
+                )
+                doc_ledger = self._run_embedded_quiescence_probe(
+                    server_port=server.server_port,
+                    env_overrides={
+                        "FULLMAG_HOST_LEDGER_ROOT": str(ledger_dir),
+                        "FULLMAG_RUNS_ROOT": str(runs_dir),
+                    },
+                )
+                self.assertEqual(doc_ledger["active_reservations"], 1)
+                with self.assertRaisesRegex(BuildControlError, "reservation"):
+                    mcp_checks.admit_backend_state(
+                        backend_doc, control, execution_kind="compiled",
+                        quiescence_probe=lambda _bid: doc_ledger,
+                    )
+
+                # Clear ledger; verify preparation_resource_leases blocks!
+                (ledger_dir / "HOST_RESOURCE_LEDGER.json").write_text('{"reservations": []}', encoding="utf-8")
+                prep_lease = runs_dir / "session-store" / "runs" / "run-1" / "preparation_resource_leases" / "gpu-0" / "lease-1.json"
+                prep_lease.parent.mkdir(parents=True)
+                prep_lease.write_text(json.dumps({"state": "active"}), encoding="utf-8")
+                doc_prep = self._run_embedded_quiescence_probe(
+                    server_port=server.server_port,
+                    env_overrides={
+                        "FULLMAG_HOST_LEDGER_ROOT": str(ledger_dir),
+                        "FULLMAG_RUNS_ROOT": str(runs_dir),
+                    },
+                )
+                self.assertGreaterEqual(doc_prep["active_local_leases"], 1)
+                with self.assertRaisesRegex(BuildControlError, "lease"):
+                    mcp_checks.admit_backend_state(
+                        backend_doc, control, execution_kind="compiled",
+                        quiescence_probe=lambda _bid: doc_prep,
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_source_input_hashes_covers_real_gate_inputs_and_detects_head_drift(self):
+        p03_spec = mcp_checks.select_case("P03")
+        hashes = mcp_checks._source_input_hashes(REPO_ROOT, p03_spec)
+        for required_path in (
+            "crates/fullmag-runtime-control/src/process_environment.rs",
+            "crates/fullmag-api/src/router_v2/middleware/auth.rs",
+            "crates/fullmag-api/src/server_mode.rs",
+            "crates/fullmag-application/src/lib.rs",
+            "compose.dev.yaml",
+            "scripts/docker_mcp_grants.py",
+        ):
+            self.assertIn(required_path, hashes, f"Missing gate input from receipt manifest: {required_path}")
+
+        # Verify mid-check git HEAD change invalidates qualification fail-closed.
+        identity = _sample_identity()
+        backend_doc = _sample_backend_document(identity)
+        registry_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": identity["source_root"],
+            "state": "active",
+        }
+        quiescent_probe = {
+            "phase": "api-live",
+            "api_health": "ok",
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+            "probe_error": None,
+        }
+        writes: dict[str, dict] = {}
+        control = mock.MagicMock(
+            project=identity["project_name"],
+            volume="fullmag-build-control-test",
+            namespace="",
+            identity=identity,
+        )
+        operation = {"root": "verification/attempts/" + "a" * 32, "receipt": {}}
+        control.operation.return_value.__enter__.return_value = operation
+        control.write.side_effect = lambda rel, doc: writes.__setitem__(rel, json.loads(json.dumps(doc)))
+        control.write_bytes.side_effect = lambda rel, data: None
+
+        def fake_docker_capture(*cmd, **kwargs):
+            if cmd[:2] == ("ps", "--all"):
+                return subprocess.CompletedProcess(cmd, 0, (backend_doc["Id"] + "\n").encode("utf-8"), b"")
+            if cmd[0] == "exec" and "qa" in cmd:
+                stdout = (
+                    b"test discover_and_direct_list ... ok\n"
+                    b"test reject_header_mismatch_before_dispatch ... ok\n"
+                    b"test legacy_handshake_is_explicit ... ok\n"
+                    b"test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+                )
+                return _completed_guest(0, stdout, b"", cmd)
+            if cmd[0] == "exec":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(quiescent_probe).encode("utf-8"), b"")
+            raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+        args = SimpleNamespace(
+            source_root=REPO_ROOT,
+            case="P01",
+            expected_project=identity["project_name"],
+            lifecycle_mode="auto",
+        )
+        commits = iter(["1" * 40, "2" * 40])
+        def fake_admit_cargo_home(doc, passed_layout):
+            self.assertIsInstance(passed_layout, dict)
+            self.assertEqual(passed_layout.get("project_id"), identity["project_id"])
+            return "/opt/fullmag/shared-cargo"
+
+        with mock.patch.object(mcp_checks.storage, "resolve_layout", return_value={"storage_root": "/mnt/wsl/storage", "worktree_id": identity["worktree_id"], "project_id": identity["project_id"]}), \
+                mock.patch.object(mcp_checks, "compose_project_identity", return_value=identity), \
+                mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry_record), \
+                mock.patch.object(mcp_checks, "toolchain_configuration", return_value={"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}}}}), \
+                mock.patch.object(mcp_checks, "BuildControl", return_value=control), \
+                mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                mock.patch.object(mcp_checks.codegen, "_inspect", return_value=backend_doc), \
+                mock.patch.object(mcp_checks, "admit_backend_mounts"), \
+                mock.patch.object(mcp_checks, "admit_cargo_home", side_effect=fake_admit_cargo_home), \
+                mock.patch.object(mcp_checks, "_source_commit", side_effect=lambda _s: next(commits)), \
+                mock.patch.object(mcp_checks, "_source_input_hashes", return_value={"scripts/docker_mcp_checks.py": "1" * 64}), \
+                mock.patch.object(mcp_checks, "require_host"), \
+                mock.patch.object(mcp_checks, "mirror_console"):
+            code = mcp_checks.run_mcp_check_unmanaged(args)
+
+        self.assertEqual(code, 1)
+        report = writes[operation["root"] + "/mcp-report.json"]
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(report["reason"], "source_commit_changed_during_check")
+
+    def test_post_execution_quiescence_recheck_blocks_mid_check_solve(self):
+        identity = _sample_identity()
+        backend_doc = _sample_backend_document(identity)
+        registry_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": identity["source_root"],
+            "state": "active",
+        }
+        quiescent_probe = {
+            "phase": "api-live",
+            "api_health": "ok",
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+            "probe_error": None,
+        }
+        busy_probe = {
+            **quiescent_probe,
+            "active_solve": True,
+            "active_queue_items": 1,
+        }
+        probes = iter([quiescent_probe, busy_probe])
+        writes: dict[str, dict] = {}
+        control = mock.MagicMock(
+            project=identity["project_name"],
+            volume="fullmag-build-control-test",
+            namespace="",
+            identity=identity,
+        )
+        operation = {"root": "verification/attempts/" + "b" * 32, "receipt": {}}
+        control.operation.return_value.__enter__.return_value = operation
+        control.write.side_effect = lambda rel, doc: writes.__setitem__(rel, json.loads(json.dumps(doc)))
+        control.write_bytes.side_effect = lambda rel, data: None
+
+        def fake_docker_capture(*cmd, **kwargs):
+            if cmd[:2] == ("ps", "--all"):
+                return subprocess.CompletedProcess(cmd, 0, (backend_doc["Id"] + "\n").encode("utf-8"), b"")
+            if cmd[0] == "exec" and "qa" in cmd:
+                stdout = (
+                    b"test discover_and_direct_list ... ok\n"
+                    b"test reject_header_mismatch_before_dispatch ... ok\n"
+                    b"test legacy_handshake_is_explicit ... ok\n"
+                    b"test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+                )
+                return _completed_guest(0, stdout, b"", cmd)
+            if cmd[0] == "exec":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(next(probes)).encode("utf-8"), b"")
+            raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+        args = SimpleNamespace(
+            source_root=REPO_ROOT,
+            case="P01",
+            expected_project=identity["project_name"],
+            lifecycle_mode="auto",
+        )
+        def fake_admit_cargo_home(doc, passed_layout):
+            self.assertIsInstance(passed_layout, dict)
+            self.assertEqual(passed_layout.get("project_id"), identity["project_id"])
+            return "/opt/fullmag/shared-cargo"
+
+        with mock.patch.object(mcp_checks.storage, "resolve_layout", return_value={"storage_root": "/mnt/wsl/storage", "worktree_id": identity["worktree_id"], "project_id": identity["project_id"]}), \
+                mock.patch.object(mcp_checks, "compose_project_identity", return_value=identity), \
+                mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry_record), \
+                mock.patch.object(mcp_checks, "toolchain_configuration", return_value={"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}}}}), \
+                mock.patch.object(mcp_checks, "BuildControl", return_value=control), \
+                mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                mock.patch.object(mcp_checks.codegen, "_inspect", return_value=backend_doc), \
+                mock.patch.object(mcp_checks, "admit_backend_mounts"), \
+                mock.patch.object(mcp_checks, "admit_cargo_home", side_effect=fake_admit_cargo_home), \
+                mock.patch.object(mcp_checks, "_source_commit", return_value="1" * 40), \
+                mock.patch.object(mcp_checks, "_source_input_hashes", return_value={"scripts/docker_mcp_checks.py": "1" * 64}), \
+                mock.patch.object(mcp_checks, "require_host"), \
+                mock.patch.object(mcp_checks, "mirror_console"):
+            code = mcp_checks.run_mcp_check_unmanaged(args)
+
+        self.assertEqual(code, 1)
+        report = writes[operation["root"] + "/mcp-report.json"]
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(report["reason"], "active_solve_detected_during_check")
+        self.assertEqual(report["preflight"]["post_quiescence"]["active_queue_items"], 1)
+
+
 class JustStorageShellMcpBoundaryTests(unittest.TestCase):
     def _dispatch(self, recipe: str):
         shell = REPO_ROOT / "scripts/just_storage_shell.sh"

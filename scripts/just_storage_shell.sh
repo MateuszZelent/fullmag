@@ -908,8 +908,8 @@ case "${recipe}" in
     docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-cuda-mapped-exchange|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft|cpu-mpi)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?([[:space:]]+--mcp-profile '(off|observer\.v1)')?[[:space:]]*$"
     docker_dev_codegen_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" codegen-openapi( --source-root '([^']+)')?[[:space:]]*$"
     docker_dev_mcp_check_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-check --source-root '([^']+)' --case '(P0[0-9]|P1[0-9]|P20)'[[:space:]]*$"
-    docker_dev_mcp_grant_preview_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-preview --source-root '([^']+)' --session-id '([^']+)'([[:space:]]+--principal-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
-    docker_dev_mcp_grant_issue_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-issue --source-root '([^']+)' --session-id '([^']+)' --principal-id '([^']+)' --expected-api-instance-id '([^']+)' --expected-session-epoch '([A-Za-z0-9._:@-]+)' --expected-request-scope-epoch '([A-Za-z0-9._:@-]+)' --token-out-file '([^']+)'([[:space:]]+--preview-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
+    docker_dev_mcp_grant_preview_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-preview --source-root '([^']+)' (--session-id '([^[:space:]'\"\`$;\\|&<>()]+)'|--session-id-b64 '([A-Za-z0-9_-]{1,512})')([[:space:]]+--principal-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
+    docker_dev_mcp_grant_issue_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-issue --source-root '([^']+)' (--session-id '([^[:space:]'\"\`$;\\|&<>()]+)'|--session-id-b64 '([A-Za-z0-9_-]{1,512})') --principal-id '([^']+)' --expected-api-instance-id '([^']+)' (--expected-session-epoch '([^[:space:]'\"\`$;\\|&<>()]+)'|--expected-session-epoch-b64 '([A-Za-z0-9_-]{1,512})') (--expected-request-scope-epoch '([^[:space:]'\"\`$;\\|&<>()]+)'|--expected-request-scope-epoch-b64 '([A-Za-z0-9_-]{1,512})') --token-out-file '([^']+)'([[:space:]]+--preview-id '([^']+)')?([[:space:]]+--ttl-seconds '([0-9]{1,5})')?([[:space:]]+--permissions '([a-z0-9.,_-]+)')?[[:space:]]*$"
     docker_dev_mcp_grant_list_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-list --source-root '([^']+)'[[:space:]]*$"
     docker_dev_mcp_grant_revoke_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" mcp-grant-revoke --source-root '([^']+)'( --grant-id '([^']+)'| --all)[[:space:]]*$"
     docker_dev_recreate_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate --direct-development --run-receipt '([^']+)' --previous-config-sha256 '([0-9a-f]{64})' --gpu-access '(auto|required|disabled)'[ ]+(--source-root '([^']+)'[ ]+)?--port '([0-9]{4,5})'[[:space:]]*$"
@@ -1007,18 +1007,37 @@ case "${recipe}" in
     elif [[ "${recipe}" =~ ${docker_dev_mcp_check_pattern} ]]; then
       docker_dev_args+=(mcp-check --source-root "${BASH_REMATCH[1]}" --case "${BASH_REMATCH[2]}")
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_preview_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-preview --source-root "${BASH_REMATCH[1]}" --session-id "${BASH_REMATCH[2]}")
-      if [[ -n "${BASH_REMATCH[4]:-}" ]]; then docker_dev_args+=(--principal-id "${BASH_REMATCH[4]}"); fi
-      if [[ -n "${BASH_REMATCH[6]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[6]}"); fi
-      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[8]}"); fi
+      docker_dev_args+=(mcp-grant-preview --source-root "${BASH_REMATCH[1]}")
+      if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
+        docker_dev_args+=(--session-id "${BASH_REMATCH[3]}")
+      else
+        docker_dev_args+=(--session-id-b64 "${BASH_REMATCH[4]}")
+      fi
+      if [[ -n "${BASH_REMATCH[6]:-}" ]]; then docker_dev_args+=(--principal-id "${BASH_REMATCH[6]}"); fi
+      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[8]}"); fi
+      if [[ -n "${BASH_REMATCH[10]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[10]}"); fi
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_issue_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-issue --source-root "${BASH_REMATCH[1]}" --session-id "${BASH_REMATCH[2]}"
-        --principal-id "${BASH_REMATCH[3]}" --expected-api-instance-id "${BASH_REMATCH[4]}"
-        --expected-session-epoch "${BASH_REMATCH[5]}" --expected-request-scope-epoch "${BASH_REMATCH[6]}"
-        --token-out-file "${BASH_REMATCH[7]}")
-      if [[ -n "${BASH_REMATCH[9]:-}" ]]; then docker_dev_args+=(--preview-id "${BASH_REMATCH[9]}"); fi
-      if [[ -n "${BASH_REMATCH[11]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[11]}"); fi
-      if [[ -n "${BASH_REMATCH[13]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[13]}"); fi
+      docker_dev_args+=(mcp-grant-issue --source-root "${BASH_REMATCH[1]}")
+      if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
+        docker_dev_args+=(--session-id "${BASH_REMATCH[3]}")
+      else
+        docker_dev_args+=(--session-id-b64 "${BASH_REMATCH[4]}")
+      fi
+      docker_dev_args+=(--principal-id "${BASH_REMATCH[5]}" --expected-api-instance-id "${BASH_REMATCH[6]}")
+      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then
+        docker_dev_args+=(--expected-session-epoch "${BASH_REMATCH[8]}")
+      else
+        docker_dev_args+=(--expected-session-epoch-b64 "${BASH_REMATCH[9]}")
+      fi
+      if [[ -n "${BASH_REMATCH[11]:-}" ]]; then
+        docker_dev_args+=(--expected-request-scope-epoch "${BASH_REMATCH[11]}")
+      else
+        docker_dev_args+=(--expected-request-scope-epoch-b64 "${BASH_REMATCH[12]}")
+      fi
+      docker_dev_args+=(--token-out-file "${BASH_REMATCH[13]}")
+      if [[ -n "${BASH_REMATCH[15]:-}" ]]; then docker_dev_args+=(--preview-id "${BASH_REMATCH[15]}"); fi
+      if [[ -n "${BASH_REMATCH[17]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[17]}"); fi
+      if [[ -n "${BASH_REMATCH[19]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[19]}"); fi
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_list_pattern} ]]; then
       docker_dev_args+=(mcp-grant-list --source-root "${BASH_REMATCH[1]}")
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_revoke_pattern} ]]; then
