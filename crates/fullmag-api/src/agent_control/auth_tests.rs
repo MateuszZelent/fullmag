@@ -1,7 +1,9 @@
 //! P03 TDD suite for observer grants, REST/MCP token isolation, Unix control
 //! socket peer+credential verification, and secret hygiene.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -14,9 +16,12 @@ use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use fullmag_application::agent_control::{
     ObserverPermission, PrincipalId, SessionPin, OBSERVER_AUDIENCE,
 };
+#[cfg(unix)]
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tower::ServiceExt;
 
@@ -26,6 +31,7 @@ use crate::agent_control::auth::{
     DEFAULT_GRANT_TTL_SECONDS, RATE_LIMIT_CALLS_PER_MINUTE,
 };
 use crate::agent_control::config::{McpRuntimeConfig, DEFAULT_MCP_PUBLIC_PORT};
+#[cfg(unix)]
 use crate::agent_control::issuer::{
     bind_and_spawn, classify_audit_delivery_outcome, classify_peer_lineage_with_lookup,
     parse_proc_stat_identity, parse_proc_stat_ppid, resolve_exact_live_session_with_barrier,
@@ -36,6 +42,7 @@ use crate::router_v2::middleware::auth::{
 };
 use crate::router_v2::middleware::version;
 use crate::server_mode::{McpProfile, ServerDeploymentMode, ServerRuntimeConfig};
+#[cfg(unix)]
 use crate::types::{AppState, LiveSessionContext};
 
 fn sha256_hex(raw: &str) -> String {
@@ -67,6 +74,7 @@ fn sample_pin(api_instance_id: &str, session_id: &str, epoch: u64) -> SessionPin
     }
 }
 
+#[cfg(unix)]
 async fn register_session(
     state: &Arc<AppState>,
     session_id: &str,
@@ -93,6 +101,7 @@ async fn register_session(
     (ctx, epoch)
 }
 
+#[cfg(unix)]
 async fn send_control_request(socket_path: &Path, payload: &Value) -> Value {
     let mut stream = UnixStream::connect(socket_path)
         .await
@@ -670,6 +679,7 @@ async fn wrong_audience_has_no_access() {
     assert_eq!(public_ctx.status(), StatusCode::OK);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn issuer_rejects_replaced_session() {
     let dir = tempfile::tempdir().expect("tempdir");
