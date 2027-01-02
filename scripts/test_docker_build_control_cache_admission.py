@@ -650,6 +650,35 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             mock.call("version", timeout=90),
         ])
 
+    def test_desktop_omitted_wsl_flag_requires_live_wsl2_kernel(self):
+        import shutil
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            self.skipTest("PowerShell unavailable")
+        guard = control._DESKTOP_SPACE_PROBE.split('$settings = ConvertFrom-Json -InputObject $raw', 1)[1].split('$root = $settings.', 1)[0]
+        script = r'''
+$ErrorActionPreference = 'Stop'
+function Check($raw, $kernel) {
+    $settings = ConvertFrom-Json -InputObject $raw
+    try {
+''' + guard + r'''
+        return 'accept'
+    } catch { return 'refuse' }
+}
+$wsl = '6.18.58.1-microsoft-standard-WSL2'
+Check '{}' $wsl
+Check '{}' '6.1-linuxkit'
+Check '{}' ''
+Check '{"WslEngineEnabled":false}' $wsl
+Check '{"WslEngineEnabled":"true"}' $wsl
+Check '{"WslEngineEnabled":null}' $wsl
+Check '{"DiskImageLocation":"custom"}' $wsl
+Check '{"WslEngineEnabled":true}' $wsl
+'''
+        result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', script],
+                                capture_output=True, check=True, timeout=30, text=True)
+        self.assertEqual(result.stdout.split(), ['accept'] + ['refuse'] * 6 + ['accept'])
+
     def test_desktop_parent_can_refuse_a_pull_even_with_free_vm_space(self):
         binding = mock.Mock(engine="docker", windows_desktop_id="desktop-engine")
         response = dict(daemon_id="desktop-engine", data_disk_root=r"D:\DockerDrive\disk",

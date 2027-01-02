@@ -91,6 +91,11 @@ jobs:
           PY
       - name: Validate exact-layer airbox grading and coordinate closure
         run: python -B -m pytest -q scripts/test_box_layered_airbox_mesh.py
+      - name: Validate local Tet4 optimization and CAD-only refinement
+        working-directory: packages/fullmag-py/tests
+        run: |
+          python -B -c "import gmsh"
+          python -B -m unittest -v test_woodpile_geometry.LocalOccRetryTests test_cad_measurements.CadMeasurements.test_single_cad_rule_still_checks_tet_volumes
       - name: Validate OCC curve identity and the two Ni skins after changing penetration
         env:
           FULLMAG_RUN_GMSH_TESTS: '1'

@@ -37,7 +37,10 @@ from fullmag.model.geometry import (
     WrinkleShell,
     Xor,
 )
-from ._gmsh_types import MeshData, SharedDomainMeshResult
+from fullmag._progress import emit_progress
+from ._gmsh_types import (
+    ALGO_3D_DELAUNAY, ALGO_3D_HXT, RF_P1_VOLUME_FLOOR_M3, MeshData, SharedDomainMeshResult,
+)
 from ._gmsh_adaptive import generate_certified_occ_mesh
 from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, geometry_order_options
 from ._region_geometry import world_region_shape
@@ -865,6 +868,22 @@ def _apply_swept_hex_transfinite_constraints(
         gmsh.model.mesh.setRecombine(3, v_tag)  # type: ignore[attr-defined]
 
 
+def _repair_local_tet_slivers(native_mesh, scale: float) -> bool:
+    """Repair small positive Tet4 volumes before extracting any dependent data."""
+    tags = native_mesh.getElementsByType(4)[0]
+    if not len(tags):
+        return False
+    volumes = np.asarray(native_mesh.getElementQualities(tags, "volume"))
+    if not np.all(np.isfinite(volumes)) or np.any(volumes <= 0):
+        return False
+    count = int(np.count_nonzero(volumes <= RF_P1_VOLUME_FLOOR_M3 * scale**3))
+    if not count:
+        return False
+    emit_progress(f"Gmsh: optimizing {count} local Tet4 slivers before strict validation")
+    native_mesh.optimize("", niter=3)
+    return True
+
+
 def generate_shared_domain_mesh_via_occ(
     geometries: list[Geometry],
     *,
@@ -1187,6 +1206,8 @@ def generate_shared_domain_mesh_via_occ(
                 "OCC fragment produced no air volumes - check airbox padding/size"
             )
 
+        # CAD fields are installed separately and removed from opts below.
+        has_local_rules = opts.has_active_local_rules
         cad_fields = [f for f in opts.size_fields if f.get("kind") == "CadSelection"]
         if catalog_request is not None or cad_fields:
             from ._cad_entities import collect_entities, preview_catalog
@@ -1515,7 +1536,10 @@ def generate_shared_domain_mesh_via_occ(
         volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
         staged_hits = []
 
+        local_slivers_optimized = False
+
         def generate_linear() -> MeshData:
+            nonlocal local_slivers_optimized
             with _GmshProgressLogger(gmsh):
                 gmsh.model.mesh.generate(3)
             # MO-3: libgmsh's Netgen optimizer segfaults (SIGSEGV) if invoked on a
@@ -1564,6 +1588,9 @@ def generate_shared_domain_mesh_via_occ(
                             )
 
 
+            if (not has_swept_specs and opts.optimize is None and has_local_rules
+                    and report.algorithm_3d_effective in (ALGO_3D_DELAUNAY, ALGO_3D_HXT)):
+                local_slivers_optimized = _repair_local_tet_slivers(gmsh.model.mesh, SCALE)
             _apply_post_mesh_options(gmsh, opts)
 
             # 9 - Extract MeshData and scale back to SI meters
@@ -1638,6 +1665,7 @@ def generate_shared_domain_mesh_via_occ(
             ],
             boundary_layer_result=report.boundary_layer_result,
             orphan_entities=orphan_entities,
+            local_slivers_optimized=local_slivers_optimized,
             algorithm_3d_requested=report.algorithm_3d_requested,
             algorithm_3d_effective=report.algorithm_3d_effective,
             algorithm_3d_fallback_reason=report.algorithm_3d_fallback_reason,

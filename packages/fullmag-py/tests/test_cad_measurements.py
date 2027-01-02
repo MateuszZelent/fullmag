@@ -94,6 +94,16 @@ class CadRulerTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux" and (importlib.util.find_spec("gmsh")
                      or os.getenv("FULLMAG_RUN_GMSH_TESTS")), "Linux Gmsh measurements")
 class CadMeasurements(unittest.TestCase):
+    def test_single_cad_rule_still_checks_tet_volumes(self):
+        from unittest.mock import patch
+        from fullmag.meshing import _gmsh_occ
+
+        cube = fm.Box(30e-9, 30e-9, 30e-9, name="body")
+        with patch.object(_gmsh_occ, "_repair_local_tet_slivers",
+                          wraps=_gmsh_occ._repair_local_tet_slivers) as screen:
+            _measure((cube,), rule(mode="all"))
+        self.assertTrue(screen.called)
+
     def test_two_objects_and_one_exclusion(self):
         started = time.monotonic()
         cube = fm.Box(60e-9, 60e-9, 60e-9, name="body")

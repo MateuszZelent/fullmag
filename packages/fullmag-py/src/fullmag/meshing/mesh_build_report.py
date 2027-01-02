@@ -83,6 +83,7 @@ def _build_shared_domain_build_report(
     # degraded = True when topology/identity had to be simplified.  A retry
     # with another OCC tetrahedral algorithm preserves the conformal CAD path.
     non_degrading_fallbacks = {
+        "conformal_occ_local_tet_optimization",
         "conformal_occ_delaunay_degenerate_retry_frontal",
         "conformal_occ_delaunay_degenerate_retry_hxt",
         "conformal_occ_hxt_degenerate_retry_delaunay",

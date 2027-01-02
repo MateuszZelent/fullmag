@@ -477,6 +477,18 @@ wybieramy najpierw HXT i odnotowujemy algorytm faktycznie zastosowany.
 Wyniki przy różnych algorytmach służą ocenie rozdzielczości geometrycznej,
 bez wnioskowania o rzędzie zbieżności metody.
 
+Przy aktywnej regule lokalnej i bez jawnego optymalizatora sprawdzamy
+objętości liniowych Tet4 przed ekstrakcją siatki OCC. Dla Delaunaya i HXT
+dodatni wyznacznik nie większy niż $10^{-30}\,\mathrm{m}^3$ uruchamia
+jedną próbę optymalizacji czworościanów Gmsh (trzy iteracje).
+Wyznacznik jest sześciokrotnością objętości. Współrzędne robocze
+przeliczamy z uwzględnieniem trzeciej potęgi skali. Próg zabezpiecza
+również obliczanie gradientów P1 w odpowiedzi częstotliwościowej.
+Odrzucamy wynik niespełniający dotychczasowych kontroli. Po niepowodzeniu
+obu algorytmów z regułą lokalną zgłaszamy błąd z danymi elementu.
+Automatyczne przejście do Frontal w tej sytuacji grozi wyczerpaniem pamięci.
+Wybór Frontal przez użytkownika pozostaje dostępny.
+
 W D256 i D289 badamy kompletność przypisania reguł i pomiarów.
 Przed próbą ustalamy tło 8 nm, cel 3 nm, promień 12 nm i przejście 10 nm,
 aby zmieścić wszystkie węzły w pamięci. Mierzymy każde skrzyżowanie.
@@ -606,6 +618,9 @@ próbek. Nie potwierdzono odtworzenia widma publikacji.
 | `apps/control-room/src/shared/domain/mesh/woodpileSeries.ts` | `woodpilePenetrationSeries` | liczności i ponowne przypisanie w podglądzie |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `normal_profile` | profil i odsunięcie |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `add_woodpile_to_occ` | objętości FEM i własność |
+| `crates/fullmag-runner/src/frequency_response.rs` | `tetra_p1_geometry` | próg wyznacznika w RF |
+| `packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py` | `_conformal_occ_degenerate_retry` | wybór algorytmu po degeneracji |
+| `packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py` | `_repair_local_tet_slivers` | optymalizacja cienkich czworościanów |
 | `packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py` | `_woodpile_fragment_rows` | własność komórek po przecięciu z Airboxem |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `woodpile_to_trimesh` | aproksymacja podglądu |
 | `packages/fullmag-py/src/fullmag/meshing/_quadratic_section.py` | `curved_section` | przekrój ścian rodzica na mapie kwadratowej |
