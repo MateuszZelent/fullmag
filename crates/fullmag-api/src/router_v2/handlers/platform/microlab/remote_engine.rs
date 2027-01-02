@@ -22,6 +22,12 @@ impl EngineHost for std::sync::Arc<crate::AppState> {
         Some(self)
     }
 }
+
+async fn live_session_name(host: Option<&crate::AppState>, session: Option<&str>) -> Option<String> {
+    let live = host?.get_live_session(session?)?;
+    let state = live.current_live_state.read().await;
+    state.as_ref().map(|snapshot| snapshot.session.problem_name.clone())
+}
 #[cfg(test)]
 impl EngineHost for () {
     fn engine_app(&self) -> Option<&crate::AppState> {
@@ -1286,6 +1292,7 @@ struct EngineSubmission {
 }
 
 struct HybridRunEntry {
+    client_instance_id: Uuid,
     shared: Option<shared::Run>,
     policy: RemoteEnginePolicy,
     canonical_study: bool,
@@ -1303,6 +1310,27 @@ struct HybridRunEntry {
     resolved_stages: Vec<ResolvedHybridStage>,
     inner: Mutex<HybridRunInner>,
     notify: Notify,
+}
+
+impl HybridRunEntry {
+    fn client_context(&self, stage: &ResolvedHybridStage) -> serde_json::Value {
+        let mut context = serde_json::json!({
+            "client_instance_id": self.client_instance_id,
+            "client_version": env!("CARGO_PKG_VERSION"), "stage_id": stage.stage_id,
+        });
+        let scene = stage.mpi_scene.as_ref().map(|s| &s.value)
+            .or_else(|| stage.scene.as_ref().map(|s| &s.scene));
+        if let Some(name) = scene.and_then(|s| s["scene"]["name"].as_str()) {
+            context["model_name"] = serde_json::json!(name);
+        }
+        if let Some((session, _)) = &self.study_identity {
+            context["session_id"] = serde_json::json!(session);
+        }
+        if let Ok(inner) = self.inner.lock() {
+            context["run_id"] = serde_json::json!(inner.run_id);
+        }
+        context
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1660,6 +1688,7 @@ impl HybridEngineCoordinator {
         &self,
         headers: &HeaderMap,
         mut policy: RemoteEnginePolicy,
+        session_name: Option<String>,
     ) -> Result<RemoteEngineStateResponse, ApiError> {
         self.require_local_deployment()?;
         // Fill any omitted stage kinds from default_target so policy always stays total.
@@ -1671,7 +1700,7 @@ impl HybridEngineCoordinator {
         }
         policy.validate()?;
         if let Some(session_id) = policy.stage_override_session_id.clone() {
-            self.apply_session_route(headers, session_id, policy).await?;
+            self.apply_session_route(headers, session_id, policy, session_name).await?;
             return self.get_state(headers).await;
         }
         policy.normalize_shared_requested_device();
@@ -2160,8 +2189,11 @@ impl HybridEngineCoordinator {
             req.stages =
                 study::capture(app, study, policy.for_workspace(Some(&study.session_id))).await?;
         }
+        let session_name = live_session_name(
+            host, req.current_study.as_ref().map(|study| study.session_id.as_str())
+        ).await;
         let _update = self.route_update.lock().await;
-        self.start_frozen_run(req, policy, handle, user, session.access_token.clone())
+        self.start_frozen_run(req, policy, handle, user, session.access_token.clone(), session_name)
     }
 
     fn start_frozen_run(
@@ -2171,6 +2203,7 @@ impl HybridEngineCoordinator {
         handle: String,
         user: super::MicroLabUser,
         token: String,
+        session_name: Option<String>,
     ) -> Result<HybridRunDetail, ApiError> {
         let run_name = req.name.trim();
         let canonical_study = req.current_study.is_some();
@@ -2372,12 +2405,16 @@ impl HybridEngineCoordinator {
             })
             .collect();
         let now = unix_time_ms();
-        let shared = if policy.runner_id.is_some() {
+        let (shared, client_instance_id) = {
             let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            Some(shared::Run::prepare(&guard, &policy, &req, user.id, &resolved_stages)?)
-        } else { None };
+            let shared = if policy.runner_id.is_some() {
+                Some(shared::Run::prepare(&guard, &policy, &req, user.id, &resolved_stages, session_name)?)
+            } else { None };
+            (shared, guard.shared.client_instance_id())
+        };
         let runner_id = policy.runner_id;
         let entry = Arc::new(HybridRunEntry {
+            client_instance_id,
             shared,
             canonical_study,
             study_identity: req
@@ -2853,7 +2890,8 @@ async fn put_policy<S: EngineHost>(
         host.engine_app().and_then(|app|app.get_live_session(id)).is_none()) {
         return Err(bad_request("remote_engine_session_required","Select an open local session before attaching the runner.".into()));
     }
-    coord.update_policy(&headers, policy).await.map(Json)
+    let session_name = live_session_name(host.engine_app(), policy.stage_override_session_id.as_deref()).await;
+    coord.update_policy(&headers, policy, session_name).await.map(Json)
 }
 
 async fn post_reservation(

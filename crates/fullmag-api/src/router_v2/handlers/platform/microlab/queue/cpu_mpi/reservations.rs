@@ -22,6 +22,32 @@ pub(in super::super) struct Release {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Checkout {
+    commit: String,
+    release: String,
+    sif_sha256: String,
+}
+
+impl Checkout {
+    fn valid(&self) -> bool {
+        fn hex(value: &str, len: usize) -> bool {
+            value.len() == len
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        }
+        hex(&self.commit, 40)
+            && hex(&self.sif_sha256, 64)
+            && self
+                .release
+                .strip_prefix(&self.commit[..12])
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .is_some_and(|suffix| hex(suffix, 20))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Task {
     task_id: u64,
     attempt_id: String,
@@ -29,6 +55,8 @@ struct Task {
     status: String,
     control_host: Option<String>,
     allocated_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fullmag_checkout: Option<Checkout>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -98,6 +126,10 @@ impl Task {
             || !valid_attempt(&self.attempt_id)
             || !valid_job(&self.slurm_job_id)
             || !valid_attempt(&self.status)
+            || self
+                .fullmag_checkout
+                .as_ref()
+                .is_some_and(|checkout| !checkout.valid())
         {
             return false;
         }
@@ -145,6 +177,32 @@ impl Receipt {
 mod tests {
     use super::super::super::{compatible, Command, Reply};
     use serde_json::{json, Value};
+
+    #[test]
+    fn checkout_provenance_is_optional_and_validated() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/specs/fixtures/microlab/cpu_mpi_reservation.json"
+        )))
+        .unwrap();
+        let request: Command = serde_json::from_value(fixture["request"].clone()).unwrap();
+        let mut reply = fixture["reply"].clone();
+        let checkout = json!({"commit": "a".repeat(40),
+            "release": format!("{}-{}", "a".repeat(12), "b".repeat(20)), "sif_sha256": "c".repeat(64)});
+        reply["reservations"][0]["fullmag_checkout"] = checkout.clone();
+        assert!(compatible(
+            &request,
+            &serde_json::from_value(reply.clone()).unwrap(),
+            "user"
+        ));
+        reply["reservations"][0]["fullmag_checkout"]["release"] =
+            json!("d".repeat(12) + "-" + &"b".repeat(20));
+        assert!(!compatible(
+            &request,
+            &serde_json::from_value(reply).unwrap(),
+            "user"
+        ));
+    }
 
     #[test]
     fn one_reservation_per_worker_bound_to_attempt_and_placement() {

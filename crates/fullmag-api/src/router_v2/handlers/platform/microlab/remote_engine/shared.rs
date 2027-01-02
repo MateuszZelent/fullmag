@@ -48,10 +48,14 @@ struct Binding {
     binding_id: Uuid,
     client_instance_id: Uuid,
     session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_name: Option<String>,
     task_id: u64,
     lanes: Vec<String>,
     device: String,
     sif_sha256: String,
+    #[serde(default)]
+    context_enabled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,12 +102,16 @@ impl Run {
         req: &CreateHybridRunRequest,
         owner: i64,
         stages: &[ResolvedHybridStage],
+        session_name: Option<String>,
     ) -> Result<Self, ApiError> {
         let study = req
             .current_study
             .as_ref()
             .ok_or_else(|| invalid("Select a committed study."))?;
-        let binding = guard.shared.binding(owner, &study.session_id, policy)?;
+        let mut binding = guard.shared.binding(owner, &study.session_id, policy)?;
+        if session_name.is_some() {
+            binding.session_name = session_name;
+        }
         if req.reservation_id.is_some()
             || req
                 .project_id
@@ -290,10 +298,12 @@ mod tests {
             binding_id: Uuid::new_v4(),
             client_instance_id: Uuid::new_v4(),
             session_id: "session".into(),
+            session_name: None,
             task_id: 17,
             lanes: vec!["fdm:double".into()],
             device: "gpu".into(),
             sif_sha256: "a".repeat(64),
+            context_enabled: false,
         };
         let base = RemoteEnginePolicy {
             default_target: EngineTarget::PcssRunner,

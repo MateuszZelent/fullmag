@@ -114,6 +114,19 @@ def test_reserve_inspect_and_release_one_attempt(monkeypatch):
     ]
 
 
+def test_optional_checkout_provenance_is_validated():
+    from fullmag.live.microlab_cpu_mpi import _valid_task
+
+    task = RESERVATION["reply"]["reservations"][0]
+    checkout = {"commit": "a" * 40, "release": "a" * 12 + "-" + "b" * 20, "sif_sha256": "c" * 64}
+    assert _valid_task(task, 2)
+    assert _valid_task({**task, "fullmag_checkout": None}, 2)
+    assert _valid_task({**task, "fullmag_checkout": checkout}, 2)
+    assert not _valid_task({**task, "fullmag_checkout": {**checkout, "release": "d" * 12 + "-" + "b" * 20}}, 2)
+    assert not _valid_task({**task, "fullmag_checkout": {**checkout, "sif_sha256": "invalid"}}, 2)
+    assert not _valid_task({**task, "fullmag_checkout": {**checkout, "extra": True}}, 2)
+
+
 @pytest.mark.parametrize("change", [
     {"control_host": "stranger"}, {"allocated_hosts": ["node01"]},
     {"allocated_hosts": ["node02", "node02.local"]}, {"slurm_job_id": None},

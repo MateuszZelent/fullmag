@@ -17,7 +17,7 @@ pub(super) fn digest(s: &str) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in super::super) struct Segment {
-    pub(super) scene: Value,
+    pub(in super::super) scene: Value,
     pub(super) stage_ids: Vec<String>,
     pub(super) execution: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -476,11 +476,13 @@ mod tests {
             runner_id: Uuid::new_v4(),
             client_instance_id: Uuid::new_v4(),
             session_id: "A".into(),
+            session_name: None,
             binding_id: Uuid::new_v4(),
             task_id: 3,
             lanes: vec!["fdm:double".into()],
             device: "cpu".into(),
             sif_sha256: "a".repeat(64),
+            context_enabled: false,
         };
         assert!(segment.validate(&binding, 4).is_ok());
         assert!(segment.validate(&binding, 3).is_err());
@@ -496,11 +498,13 @@ mod tests {
             runner_id: Uuid::new_v4(),
             client_instance_id: Uuid::new_v4(),
             session_id: "A".into(),
+            session_name: None,
             binding_id: Uuid::new_v4(),
             task_id: 3,
             lanes: lanes.iter().map(|lane| (*lane).to_owned()).collect(),
             device: device.into(),
             sif_sha256: "a".repeat(64),
+            context_enabled: false,
         }
     }
 

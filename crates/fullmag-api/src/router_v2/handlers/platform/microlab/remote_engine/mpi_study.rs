@@ -373,6 +373,7 @@ async fn bridge(
         "input_directory":root.join("inputs"), "input_sha256":hashes,
         "output_directory":root, "resume":existed, "handoff":handoff,
     });
+    envelope["client_context"] = entry.client_context(stage);
     if !study_lease.is_null() {
         envelope["study_lease"] = study_lease;
     }

@@ -510,6 +510,7 @@ def _release_study(envelope):
     client, mode = read_only_client(envelope["policy"], envelope["local_api_url"],
                                     envelope["session_handle"], envelope["workspace_project_id"])
     try:
+        client._fullmag_client_context = envelope.get("client_context")
         session = _study_session(envelope, client, mode, lease, existing=True, reconcile=True)
         session.release(timeout_s=3600, reconcile=True)
     finally:
@@ -612,14 +613,14 @@ def _study_solve(envelope, client, mode, problem, model, checkpoint):
 
 def execute(envelope):
     if isinstance(envelope, dict) and envelope.get("release_only") is True:
-        if (set(envelope) != {"schema", "run_id", "scene_sha256", "policy", "session_handle",
+        if (set(envelope) - {"client_context"} != {"schema", "run_id", "scene_sha256", "policy", "session_handle",
                               "workspace_project_id", "local_api_url", "study_lease", "release_only"}
                 or envelope["schema"] != SCHEMA):
             raise ValueError("Invalid MPI release request.")
         _release_study(envelope)
     expected = {"schema", "scene_json", "scene_sha256", "policy", "local_api_url",
                 "session_handle", "input_directory", "input_sha256", "output_directory", "run_id", "engine"}
-    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id", "handoff", "study_lease"} or not expected <= set(envelope):
+    if not isinstance(envelope, dict) or set(envelope) - expected - {"resume", "workspace_project_id", "handoff", "study_lease", "client_context"} or not expected <= set(envelope):
         raise ValueError("Invalid study bridge request.")
     if envelope["schema"] != SCHEMA or type(envelope.get("resume", False)) is not bool:
         raise ValueError("Unsupported study bridge version.")
@@ -661,6 +662,7 @@ def execute(envelope):
         problem, steps, model, client, mode = prepared
         try:
             resume = envelope.get("resume", False)
+            client._fullmag_client_context = envelope.get("client_context")
             client._status_only_mpi_bridge = resume
             client._prepared_spatial_mpi = (problem, model["engine"], steps, model)
             if envelope.get("study_lease") is not None:

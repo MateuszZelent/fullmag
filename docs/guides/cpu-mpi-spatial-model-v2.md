@@ -115,3 +115,35 @@ They do not contain a Zarr archive, intermediate fields or integrator
 history. The checkpoint records submission state. It is not a physical
 restart file. Older workers whose receipts have no artifact manifest cannot
 provide these arrays.
+
+
+## Kontekst klienta w logach MicroLaba
+
+Fullmag wysyła opcjonalne zdarzenia `attached`, `run_requested` i
+`detached` po wykryciu protokołu `fullmag.client_context.v1`. Zdarzenia
+są przypisane do potwierdzonej próby zadania. Odpytywanie statusu nie tworzy
+zdarzeń. Brak obsługi protokołu lub błąd zapisu kontekstu nie zatrzymuje Solve.
+Rozłączenie jest zgłaszane po potwierdzeniu zwolnienia zasobu. Przy utracie
+połączenia bez potwierdzenia MicroLab pokazuje ostatni kontakt.
+
+Shared Runner odczytuje flagę z odpowiedzi readiness. Compute Engine i SDK MPI
+korzystają z flagi katalogu. Konto i adres połączenia ustala MicroLab.
+Kontekst nie zmienia podpisanych receiptów ani wyników solvera.
+
+W samodzielnym SDK można przekazać opcjonalne nazwy i identyfikatory przez
+argument `client_context` funkcji `fullmag.remote_engine`.
+
+```python
+engine = fullmag.remote_engine(
+    client_context={
+        "session_id": "qualification-session-01",
+        "session_name": "MPI qualification",
+        "model_name": "Precession test",
+    },
+    # Pozostałe ustawienia Remote Engine i CPU MPI.
+)
+```
+
+Identyfikator instancji jest generowany automatycznie. Można podać własny UUID
+w polu `client_instance_id`. Nazwa modelu i nazwa sesji są niezależne.
+Nie przekazuj tokenów ani ścieżek do danych użytkownika w metadanych.
