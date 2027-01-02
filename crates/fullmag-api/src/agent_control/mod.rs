@@ -9,9 +9,13 @@ pub(crate) mod auth;
 pub(crate) mod config;
 pub(crate) mod context;
 pub(crate) mod issuer;
+pub(crate) mod model;
+pub(crate) mod script;
 pub(crate) mod session;
 
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod authoring_read_tests;
 #[cfg(test)]
 mod context_tests;
