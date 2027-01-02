@@ -34,6 +34,9 @@ def script_text(case, equilibrium=None):
         if text.count(old) != 1:
             raise ValueError(f"Expected one {old!r} in {path.name}")
         text = text.replace(old, new)
+    if case.get("relax_only"):
+        text = text.split("study.stages.add_frequency_response(")[0].replace(
+            'study.save_response("susceptibility_tensor")\n', "")
     if equilibrium is not None:
         if text.count(SOURCE_LINE) != 1:
             raise ValueError("Expected one equilibrium source line")
@@ -62,15 +65,22 @@ def summarize_trace(path):
             groups.setdefault(key, []).append(row)
     answer = []
     for (tangent, kind, rtol, limit), rows in groups.items():
-        iterations = [r["iterations"] for r in rows]
-        residuals = [r["relative_residual"] for r in rows]
+        accepted = [r for r in rows if r["accepted"]]
+        iterations = [r["iterations"] for r in accepted]
+        residuals = [r["relative_residual"] for r in accepted]
+        refused = [i for i, r in enumerate(rows) if not r["accepted"]]
         answer.append({
             "rf_tangent": bool(tangent), "solver_kind": kind, "native_relative_tolerance": rtol,
-            "native_max_iterations": limit, "solves": len(rows),
-            "rejected": sum(not r["accepted"] for r in rows),
+            "native_max_iterations": limit, "accepted": len(accepted), "rejected": len(refused),
+            # A periodic warm start that misses the certificate is retried from zero.
+            "rejected_without_accepted_retry": sum(
+                i + 1 >= len(rows) or not rows[i + 1]["accepted"] for i in refused),
+            "rejected_iterations_max": max((rows[i]["iterations"] for i in refused), default=None),
+            "rejected_residual_max": max((rows[i]["relative_residual"] for i in refused), default=None),
+            # Accepted counts include the iterations of the rejected warm start before them.
             "iterations_total": sum(iterations), "iterations_median": quantile(iterations, .5),
-            "iterations_p99": quantile(iterations, .99), "iterations_max": max(iterations),
-            "residual_median": quantile(residuals, .5), "residual_max": max(residuals),
+            "iterations_p99": quantile(iterations, .99), "iterations_max": max(iterations, default=None),
+            "residual_median": quantile(residuals, .5), "residual_max": max(residuals, default=None),
         })
     return answer
 
