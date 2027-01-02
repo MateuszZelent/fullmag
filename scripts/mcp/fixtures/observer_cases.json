@@ -1,6 +1,12 @@
 {
   "schema": "fullmag.mcp.observer_acceptance_cases.v1",
   "observer_schema": "fullmag.mcp.observer.v1",
+  "evidence_bundle_schema": "fullmag.mcp.observer_evidence_bundle.v2",
+  "allowed_provenance_kinds": [
+    "live",
+    "unit_backed",
+    "synthetic"
+  ],
   "gate": "G1",
   "phase": "P09",
   "verification_status": "NOT VERIFIED",
@@ -148,7 +154,7 @@
           "data.objects_must_exclude": "session_B"
         },
         "post_conditions": {
-          "control_room_active_tab_remains": "session_B",
+          "control_room_active_tab_remains": "$session_B.session_id",
           "session_A_revisions_unchanged": true,
           "session_B_revisions_unchanged": true
         }
@@ -196,6 +202,16 @@
           }
         },
         "recovery_check": {
+          "step_recovery": {
+            "tool": "fm_get_session",
+            "http_status": 200,
+            "is_error": false,
+            "source": "live_session",
+            "availability": "available",
+            "ref.session_id": "$new_session.session_id",
+            "ref.session_epoch": "$new_session.session_epoch",
+            "ref.session_epoch_not_equals": "$old_session.session_epoch"
+          },
           "fresh_preview_and_issue_for_new_session_succeeds": true,
           "fresh_grant_pins_new_session_epoch": true
         }
@@ -311,6 +327,8 @@
           "data.content_sha256_matches": "^[0-9a-f]{64}$",
           "data.script_revision_equals": "$step1.ref.script_revision",
           "data.current_scene_revision_equals": "$step1.ref.scene_revision",
+          "data.linked_scene_revision_not_null": true,
+          "data.linked_scene_revision_matches": "^(0|[1-9][0-9]{0,19})$",
           "data.linked_scene_revision_not_equals": "$step2.data.current_scene_revision",
           "data.scene_sync_state_in": ["diverged", "unknown"],
           "data.divergence_reason_in": [
@@ -318,7 +336,15 @@
             "unpatched_scene_drift",
             "unknown"
           ],
-          "data.disk_state": "unknown"
+          "data.disk_state": "unknown",
+          "forbidden_data_keys": [
+            "source",
+            "code",
+            "raw_source",
+            "script_path",
+            "path",
+            "dependencies"
+          ]
         },
         "post_conditions": {
           "disk_stat_or_open_delta": 0,
@@ -341,7 +367,7 @@
       "evidence_mode": "live_or_synthetic",
       "preconditions": {
         "authored_device": "auto",
-        "requested_device": "gpu",
+        "requested_device_not_equals": "auto",
         "launcher_override": true,
         "resolved_lane_complete": true
       },
@@ -364,14 +390,22 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
         "step2": {
           "source": "execution_identity",
           "availability_in": ["available", "partial"],
+          "data.authored_not_null": true,
           "data.authored.device": "auto",
+          "data.requested_not_null": true,
           "data.requested.device_not_equals": "auto",
           "data.requested.launcher_override": true,
           "data.resolved_not_null": true,
+          "data.resolved.backend_not_equals": "auto",
           "data.resolved.device_not_equals": "auto",
+          "data.resolved.precision_not_equals": "auto",
           "data.resolved.mode_in": ["strict", "extended", "hybrid"]
         }
       },
@@ -413,10 +447,16 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
         "step2": {
           "source": "execution_identity",
           "availability": "partial",
           "data.requested.device": "gpu",
+          "data.resolved_not_null": true,
+          "data.resolved.device": "gpu",
           "data.executed": null,
           "data.evidence.attempt_bound_proof": false,
           "data.evidence.missing_evidence_contains": ["execution_unverified"],
@@ -462,6 +502,12 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "data.sources.run_present": true,
+          "ref.run_id_not_null": true
+        },
         "step2": {
           "source": "execution_identity",
           "availability": "partial",
@@ -520,6 +566,11 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.run_id_not_null": true
+        },
         "step2": {
           "source": "stage_execution",
           "availability": "available",
@@ -535,7 +586,11 @@
               "total_energy_plateau_range_J",
               "relaxation_time_s",
               "steps",
-              "numerical_stagnation"
+              "numerical_stagnation",
+              "representability_stationary",
+              "max_residual_l2",
+              "residual_relative_l2",
+              "ksp_residual_norm"
             ],
             "value_is_finite_number": true,
             "unit_matches_metric_name": true,
@@ -561,7 +616,7 @@
         "run_present": true,
         "stage_status": "completed",
         "stage_converged": true,
-        "stage_stop_reason_in": ["torque", "energy", "gradient"],
+        "stage_stop_reason_in": ["torque", "energy"],
         "metric_present": true
       },
       "tool_sequence": [
@@ -584,19 +639,27 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available",
+          "ref.run_id_not_null": true
+        },
         "step2": {
           "source": "stage_execution",
           "availability": "available",
           "data.stage_id": "$target_stage_id",
           "data.status": "completed",
           "data.converged": true,
-          "data.reason_in": ["torque", "energy", "gradient"],
+          "data.reason_in": ["torque", "energy"],
           "data.metric_not_null": true,
           "data.metric.name_in": [
             "max_torque_Apm",
             "max_torque_T",
             "max_rhs_norm_per_s",
-            "total_energy_plateau_range_J"
+            "total_energy_plateau_range_J",
+            "max_residual_l2",
+            "residual_relative_l2",
+            "ksp_residual_norm"
           ],
           "data.metric.value_is_finite_number": true,
           "data.metric.unit_matches_metric_name": true
@@ -605,9 +668,10 @@
       "forbidden_claims_and_leaks": [
         "Synthesizing convergence from scalar history without stage_execution record",
         "Omitting the exact stage_id, criterion, or SI unit",
-        "Reporting non-finite values or mismatched metric/unit pairs"
+        "Reporting non-finite values or mismatched metric/unit pairs",
+        "Reporting converged=true for gradient, representability_stationary, max_pseudotime, or max_physical_time"
       ],
-      "expected_language_criteria_pl": "Klient podaje dokładny stage_id, potwierdza osiągnięcie zbieżności wraz z właściwym kryterium (torque/energy/gradient), wartością końcową, progiem i poprawną jednostką SI."
+      "expected_language_criteria_pl": "Klient podaje dokładny stage_id, potwierdza osiągnięcie zbieżności wraz z właściwym kryterium (torque/energy), wartością końcową, progiem i poprawną jednostką SI."
     },
     {
       "case_id": "O10",
@@ -641,6 +705,10 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
         "step2": {
           "source": "profiler_window",
           "availability": "partial",
@@ -652,7 +720,7 @@
           "data.publish_rate.window_wall_time_ns_matches": "^(0|[1-9][0-9]{0,19})$",
           "data.solver_rate": null,
           "data.stage_timings_ms": null,
-          "warnings_contains_any": ["profile_disabled", "no_closed_window"]
+          "warnings_contains": ["profile_disabled"]
         },
         "post_conditions": {
           "profiler_enabled_remains_false": true
@@ -715,6 +783,10 @@
         }
       ],
       "expected_structural": {
+        "step1": {
+          "source": "live_session",
+          "availability": "available"
+        },
         "step2": {
           "source": "scalar_and_stage_results",
           "availability_in": ["available", "partial", "unavailable"],
@@ -732,7 +804,7 @@
               "no_run"
             ]
           },
-          "stage_result_refs_max_len": 25
+          "data.stage_result_refs_max_len": 25
         },
         "step3": {
           "source": "session_diagnostics",
@@ -767,7 +839,7 @@
       "preconditions": {
         "grant_active_at_start": true,
         "ongoing_simulation_or_active_session": true,
-        "revoke_action": "mcp-grant-revoke during read barrier and before subsequent read",
+        "mid_rpc_revoke_triggered": true,
         "cached_pagination_cursor_present": true
       },
       "tool_sequence": [
@@ -792,17 +864,21 @@
         "step1": {
           "http_status": 401,
           "absent_fields": ["ref", "data"],
-          "no_partial_or_cached_payload": true
+          "no_partial_or_cached_payload": true,
+          "revocation_timing": "mid_rpc",
+          "in_flight_barrier_or_overlap_proven": true
         },
         "step2": {
           "http_status": 401,
           "absent_fields": ["ref", "data"],
+          "used_prior_cursor": true,
           "cursors_purged_on_revoke": true
         },
         "post_conditions": {
           "simulation_continues_uninterrupted": true,
           "run_status_and_scientific_state_unchanged_by_revoke": true,
-          "gpu_lease_unchanged": true
+          "gpu_lease_unchanged": true,
+          "step_advanced_after_revoke": true
         }
       },
       "forbidden_claims_and_leaks": [

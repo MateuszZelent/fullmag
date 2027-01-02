@@ -32,6 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import math
@@ -52,7 +53,9 @@ from uuid import uuid4
 
 REPORT_SCHEMA = "fullmag.mcp.observer_acceptance_report.v1"
 FIXTURE_SCHEMA = "fullmag.mcp.observer_acceptance_cases.v1"
+EVIDENCE_BUNDLE_SCHEMA = "fullmag.mcp.observer_evidence_bundle.v2"
 OBSERVER_SCHEMA = "fullmag.mcp.observer.v1"
+GRADER_VERSION = "2.0.0"
 PROTOCOL_VERSION = "2026-07-28"
 META_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 META_CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
@@ -93,9 +96,36 @@ LIVE_REF_KEYS = (
 )
 DECIMAL_U64_RE = re.compile(r"^(?:0|[1-9][0-9]{0,19})$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+CHECK_CASE_RE = re.compile(r"^P(?:0[0-9]|1[0-9]|20)$")
+ASSERTION_PATH_RE = re.compile(r"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*$")
 SAFE_KEY_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 MCP_TOKEN_PATTERN = re.compile(r"fmmcp_obs1_[A-Za-z0-9._-]+")
 BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+ALLOWED_PROVENANCE_KINDS = frozenset({"live", "unit_backed", "synthetic"})
+ENVELOPE_ROOT_KEYS = frozenset({
+    "source",
+    "availability",
+    "revision",
+    "data",
+    "ref",
+    "warnings",
+    "truncated",
+    "next_cursor",
+    "error",
+})
+DIAGNOSTIC_ENTRY_ALLOWED_KEYS = frozenset({"code", "category", "severity", "step", "safe_params"})
+STAGE_TIMING_ALLOWED_KEYS = frozenset({
+    "total_step_ms",
+    "exchange_ms",
+    "demag_ms",
+    "local_fields_ms",
+    "rhs_ms",
+    "integrator_ms",
+    "publish_ms",
+})
 
 STAGE_METRIC_UNITS: Mapping[str, str] = {
     "max_torque_Apm": "A/m",
@@ -105,7 +135,13 @@ STAGE_METRIC_UNITS: Mapping[str, str] = {
     "relaxation_time_s": "s",
     "steps": "1",
     "numerical_stagnation": "1",
+    "representability_stationary": "1",
+    "max_residual_l2": "1",
+    "residual_relative_l2": "1",
+    "ksp_residual_norm": "1",
 }
+
+_MISSING = object()
 
 
 class AcceptanceError(RuntimeError):
@@ -614,6 +650,37 @@ def _is_finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _strict_equal(actual: object, expected: object) -> bool:
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    return actual == expected
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Return lowercase 64-hex SHA-256 digest of a file."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def grader_sha256() -> str:
+    """Return SHA-256 digest of this acceptance grader source file."""
+    return compute_file_sha256(Path(__file__).resolve())
+
+
+def grader_provenance(cases_path: Path, repo_root: Path | None = None) -> dict[str, str]:
+    """Return pinned provenance metadata for constructing verifiable evidence bundles."""
+    return {
+        "schema": EVIDENCE_BUNDLE_SCHEMA,
+        "commit_sha": _git_head_sha(repo_root),
+        "grader_version": GRADER_VERSION,
+        "grader_sha256": grader_sha256(),
+        "fixture_sha256": compute_file_sha256(cases_path),
+    }
+
+
 def validate_live_ref(ref: object) -> list[str]:
     violations: list[str] = []
     if not isinstance(ref, dict):
@@ -723,7 +790,14 @@ def validate_tool_envelope(tool_name: str, call: RpcCallResult) -> list[str]:
     elif tool_name == "fm_get_solver_status":
         reason = data.get("reason")
         converged = data.get("converged")
-        if reason in {"max_steps", "user_cancelled", "backend_error"} and converged is True:
+        if reason in {
+            "max_steps",
+            "max_pseudotime",
+            "max_physical_time",
+            "user_cancelled",
+            "backend_error",
+            "gradient",
+        } and converged is True:
             violations.append(f"non_convergent_reason_claimed_converged:{reason}")
         metric = data.get("metric")
         if metric is not None:
@@ -732,6 +806,13 @@ def validate_tool_envelope(tool_name: str, call: RpcCallResult) -> list[str]:
             else:
                 m_name = metric.get("name")
                 m_unit = metric.get("unit")
+                if m_name in {
+                    "steps",
+                    "relaxation_time_s",
+                    "numerical_stagnation",
+                    "representability_stationary",
+                } and converged is True:
+                    violations.append(f"non_convergent_metric_claimed_converged:{m_name}")
                 expected_unit = STAGE_METRIC_UNITS.get(str(m_name))
                 if expected_unit is None or m_unit != expected_unit:
                     violations.append(f"solver_metric_unit_mismatch:{m_name}:{m_unit}")
@@ -749,6 +830,16 @@ def validate_tool_envelope(tool_name: str, call: RpcCallResult) -> list[str]:
                     for u_key in ("source_revision", "window_step_count", "window_wall_time_ns"):
                         if not _is_decimal_u64(rate.get(u_key)):
                             violations.append(f"{rate_key}_{u_key}_not_decimal_u64")
+        timings = data.get("stage_timings_ms")
+        if timings is not None:
+            if not isinstance(timings, dict):
+                violations.append("stage_timings_ms_not_object")
+            else:
+                for t_key, t_val in timings.items():
+                    if t_key not in STAGE_TIMING_ALLOWED_KEYS:
+                        violations.append(f"stage_timings_ms_unknown_key:{t_key!r}")
+                    elif t_val is not None and (not _is_finite_number(t_val) or float(t_val) < 0.0):
+                        violations.append(f"stage_timings_ms_invalid:{t_key}")
     elif tool_name == "fm_get_diagnostics":
         scanned = data.get("scanned_records")
         entries = data.get("entries")
@@ -774,6 +865,10 @@ def validate_tool_envelope(tool_name: str, call: RpcCallResult) -> list[str]:
             else:
                 if ref.get("run_id") != latest.get("run_id"):
                     violations.append("latest_scalar_run_id_mismatch")
+                if ref.get("attempt_id") is not None and latest.get("attempt_id") != ref.get("attempt_id"):
+                    violations.append("latest_scalar_attempt_id_mismatch")
+                if ref.get("ownership_epoch") is not None and latest.get("ownership_epoch") != ref.get("ownership_epoch"):
+                    violations.append("latest_scalar_ownership_epoch_mismatch")
                 quantities = latest.get("quantities")
                 if not isinstance(quantities, list) or len(quantities) > MAX_RESULT_SCALARS:
                     violations.append("latest_scalar_quantities_out_of_bound")
@@ -836,12 +931,16 @@ def build_report_envelope(
     payload: Mapping[str, object],
     repo_root: Path | None = None,
 ) -> dict[str, object]:
+    sha = _git_head_sha(repo_root)
     return {
         "schema": REPORT_SCHEMA,
         "observer_schema": OBSERVER_SCHEMA,
         "subcommand": subcommand,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "git_sha": _git_head_sha(repo_root),
+        "commit_sha": sha,
+        "git_sha": sha,
+        "grader_version": GRADER_VERSION,
+        "grader_sha256": grader_sha256(),
         "protocol_version": PROTOCOL_VERSION,
         "client": {
             "name": CLIENT_NAME,
@@ -1217,6 +1316,17 @@ def _run_live_observation_with_client(
     remaining_specs.append(("fm_get_results", results_args))
 
     tool_outputs: dict[str, dict | None] = {"fm_get_session": sess_call.structured_content}
+    recorded_steps: dict[str, dict[str, object]] = {
+        "fm_get_session": {
+            "tool": "fm_get_session",
+            "http_status": sess_call.http_status,
+            "headers": dict(sess_call.headers),
+            "wire_bytes": sess_call.wire_bytes,
+            "is_error": sess_call.is_error,
+            "structured_content": sess_call.structured_content,
+            "text_content_json": sess_call.text_content_json,
+        }
+    }
     for t_name, t_args in remaining_specs:
         if t_name not in tool_names:
             steps[t_name] = {"verdict": "NOT VERIFIED", "reason": "tool_not_in_grant_permissions"}
@@ -1226,6 +1336,15 @@ def _run_live_observation_with_client(
         violations.extend(f"{t_name}:{v}" for v in t_violations)
         sc = call.structured_content
         tool_outputs[t_name] = sc
+        recorded_steps[t_name] = {
+            "tool": t_name,
+            "http_status": call.http_status,
+            "headers": dict(call.headers),
+            "wire_bytes": call.wire_bytes,
+            "is_error": call.is_error,
+            "structured_content": sc,
+            "text_content_json": call.text_content_json,
+        }
         steps[t_name] = {
             "http_status": call.http_status,
             "is_error": call.is_error,
@@ -1241,48 +1360,71 @@ def _run_live_observation_with_client(
             "violations": t_violations,
         }
 
-    # Honest case evidence derivation: ONLY mark a case observed if its exact
-    # state actually occurred during this observation; never fabricate PASS.
+    # Single-snapshot observation is raw input evidence, NOT a complete P09
+    # verdict (preconditions, postconditions, and multi-session/revoke checks
+    # are graded by verify-fixtures). Evaluate step-level assertions mechanically
+    # against observer_cases.json when available, always keeping status=NOT VERIFIED.
     case_evidence: dict[str, dict[str, object]] = {
-        cid: {"status": "NOT VERIFIED", "evidence_source": source_tag}
+        cid: {
+            "status": "NOT VERIFIED",
+            "evidence_source": source_tag,
+            "step_assertions_matched": False,
+            "requires_full_bundle_grading": True,
+        }
         for cid in REQUIRED_CASE_IDS
     }
-    model_sc = tool_outputs.get("fm_get_model")
-    if isinstance(model_sc, dict) and model_sc.get("availability") == "unavailable" and "scene_not_loaded" in (model_sc.get("warnings") or []):
-        case_evidence["O03"] = {"status": "PASS", "evidence_source": source_tag, "observed": "scene_not_loaded"}
-    script_sc = tool_outputs.get("fm_get_script")
-    if isinstance(script_sc, dict) and isinstance(script_sc.get("data"), dict):
-        sd = script_sc["data"]
-        if sd.get("scene_sync_state") in {"diverged", "unknown"} and sd.get("disk_state") == "unknown":
-            case_evidence["O04"] = {
-                "status": "PASS",
-                "evidence_source": source_tag,
-                "observed": sd.get("scene_sync_state"),
+    default_cases_path = Path(__file__).resolve().parent / "fixtures" / "observer_cases.json"
+    if default_cases_path.is_file():
+        fixture_doc, fixture_errs = validate_fixture_file(default_cases_path)
+        if not fixture_errs and isinstance(fixture_doc.get("cases"), list):
+            single_session_cases = {
+                "O03": "fm_get_model",
+                "O04": "fm_get_script",
+                "O05": "fm_get_execution",
+                "O06": "fm_get_execution",
+                "O07": "fm_get_execution",
+                "O08": "fm_get_solver_status",
+                "O09": "fm_get_solver_status",
+                "O10": "fm_get_performance",
             }
-    exec_sc = tool_outputs.get("fm_get_execution")
-    if isinstance(exec_sc, dict) and isinstance(exec_sc.get("data"), dict):
-        ed = exec_sc["data"]
-        authored = ed.get("authored") or {}
-        requested = ed.get("requested") or {}
-        evidence = ed.get("evidence") or {}
-        if authored.get("device") == "auto" and requested.get("launcher_override") is True and ed.get("resolved") is not None:
-            case_evidence["O05"] = {"status": "PASS", "evidence_source": source_tag, "observed": "auto_with_override"}
-        if requested.get("device") == "gpu" and ed.get("executed") is None and evidence.get("attempt_bound_proof") is False:
-            case_evidence["O06"] = {"status": "PASS", "evidence_source": source_tag, "observed": "gpu_unverified"}
-        if evidence.get("worker_lifecycle_state") == "awaiting_limit_confirmation" and evidence.get("solve_started_proof") is False:
-            case_evidence["O07"] = {"status": "PASS", "evidence_source": source_tag, "observed": "awaiting_limit_confirmation"}
-    solver_sc = tool_outputs.get("fm_get_solver_status")
-    if isinstance(solver_sc, dict) and isinstance(solver_sc.get("data"), dict):
-        st = solver_sc["data"]
-        if st.get("status") == "completed" and st.get("reason") == "max_steps" and st.get("converged") is False:
-            case_evidence["O08"] = {"status": "PASS", "evidence_source": source_tag, "observed": "max_steps_not_converged"}
-        if st.get("status") == "completed" and st.get("converged") is True and st.get("reason") in {"torque", "energy", "gradient"} and isinstance(st.get("metric"), dict):
-            case_evidence["O09"] = {"status": "PASS", "evidence_source": source_tag, "observed": st.get("reason")}
-    perf_sc = tool_outputs.get("fm_get_performance")
-    if isinstance(perf_sc, dict) and isinstance(perf_sc.get("data"), dict):
-        pd = perf_sc["data"]
-        if perf_sc.get("availability") == "partial" and pd.get("publish_rate") is not None and pd.get("solver_rate") is None:
-            case_evidence["O10"] = {"status": "PASS", "evidence_source": source_tag, "observed": "partial_publish_only"}
+            snapshot_context: dict[str, object] = {}
+            if effective_stage_id:
+                snapshot_context["target_stage_id"] = effective_stage_id
+            for case_spec in fixture_doc["cases"]:
+                cid = str(case_spec.get("case_id", ""))
+                target_tool = single_session_cases.get(cid)
+                if target_tool is None or target_tool not in recorded_steps:
+                    continue
+                pair_steps = {
+                    "step1": recorded_steps["fm_get_session"],
+                    "step2": recorded_steps[target_tool],
+                }
+                exp_struct = case_spec.get("expected_structural") or {}
+                step_missing: list[str] = []
+                step_failed: list[str] = []
+                step_critical: list[str] = []
+                for step_key in ("step1", "step2"):
+                    step_spec = exp_struct.get(step_key)
+                    if isinstance(step_spec, dict):
+                        _evaluate_step_assertions(
+                            step_key=step_key,
+                            step_spec=step_spec,
+                            step_obj=pair_steps[step_key],
+                            context=snapshot_context,
+                            recorded_steps=pair_steps,
+                            recorded_preconditions={},
+                            missing=step_missing,
+                            failed=step_failed,
+                            critical=step_critical,
+                        )
+                matched = not step_missing and not step_failed and not step_critical
+                case_evidence[cid] = {
+                    "status": "NOT VERIFIED",
+                    "evidence_source": source_tag,
+                    "step_assertions_matched": matched,
+                    "requires_full_bundle_grading": True,
+                    "failed_step_assertions": (step_failed + step_critical)[:6],
+                }
 
     overall = "PASS" if not violations else "FAIL"
     return build_report_envelope(
@@ -1294,6 +1436,7 @@ def _run_live_observation_with_client(
             "session_state_tag": session_state_tag,
             "live_ref": live_ref,
             "steps": steps,
+            "recorded_steps": recorded_steps,
             "violations": violations,
             "case_evidence": case_evidence,
         },
@@ -1301,12 +1444,175 @@ def _run_live_observation_with_client(
 
 
 # ---------------------------------------------------------------------------
-# Subcommand 3: verify-fixtures (and default --cases P09 acceptance runner)
+# Subcommand 3: verify-fixtures (and default --cases P09 mechanical grader)
 # ---------------------------------------------------------------------------
+
+_SUFFIX_OPERATORS: tuple[str, ...] = (
+    "_contains_any",
+    "_not_equals",
+    "_not_null",
+    "_contains",
+    "_matches",
+    "_max_len",
+    "_equals",
+    "_lte",
+    "_in",
+)
+
+_SPECIAL_STEP_ASSERTION_KEYS = frozenset({
+    "tool",
+    "http_status",
+    "is_error",
+    "fail_closed",
+    "when_http_200",
+    "when_http_401",
+    "absent_fields",
+    "forbidden_data_keys",
+    "data.objects_only_from",
+    "data.objects_must_exclude",
+    "data.metric_when_present",
+    "data.metric.value_is_finite_number",
+    "data.metric.unit_matches_metric_name",
+    "when_latest_scalar_present",
+    "when_latest_scalar_null",
+    "verified_quantities_have_finite_value_and_unit",
+    "missing_or_unlinked_quantities_have_null_value",
+    "data.entries_safe_params_keys_match",
+    "data.entries_only_closed_codes_and_safe_params",
+    "unclassified_entries_counted_not_replayed",
+    "no_partial_or_cached_payload",
+    "revocation_timing",
+    "in_flight_barrier_or_overlap_proven",
+    "used_prior_cursor",
+    "cursors_purged_on_revoke",
+})
+
+_METRIC_WHEN_PRESENT_KEYS = frozenset({
+    "name_in",
+    "value_is_finite_number",
+    "unit_matches_metric_name",
+    "threshold_is_finite_when_present",
+})
+
+_SUPPORTED_POST_CONDITION_KEYS = frozenset({
+    "control_room_active_tab_remains",
+    "session_A_revisions_unchanged",
+    "session_B_revisions_unchanged",
+    "python_helper_invocations_delta",
+    "scene_revision_unchanged",
+    "script_revision_unchanged",
+    "disk_reads_delta",
+    "disk_stat_or_open_delta",
+    "profiler_enabled_remains_false",
+    "workspace_sqlite_opened",
+    "canary_substrings_absent_from_all_responses",
+    "simulation_continues_uninterrupted",
+    "run_status_and_scientific_state_unchanged_by_revoke",
+    "gpu_lease_unchanged",
+    "step_advanced_after_revoke",
+})
+
+_SUPPORTED_RECOVERY_KEYS = frozenset({
+    "step_recovery",
+    "fresh_preview_and_issue_for_new_session_succeeds",
+    "fresh_grant_pins_new_session_epoch",
+})
+
+_CRITICAL_ENVELOPE_VIOLATION_PREFIXES = (
+    "response_wire_bytes_exceeded",
+    "missing_cache_control_no_store",
+    "structured_content_text_content_mismatch",
+    "error_envelope_contains_",
+    "script_disk_state_not_unknown",
+    "executed_without_attempt_bound_proof",
+    "executed_without_solve_started_proof",
+    "executed_attempt_id_mismatch",
+    "non_convergent_reason_claimed_converged",
+    "non_convergent_metric_claimed_converged",
+    "unsafe_diagnostic_param_key",
+    "missing_quantity_has_non_null_value",
+    "unlinked_quantity_has_non_null_value",
+    "latest_scalar_run_id_mismatch",
+    "latest_scalar_attempt_id_mismatch",
+    "latest_scalar_ownership_epoch_mismatch",
+)
+
+
+def _split_assertion_operator(key: str) -> tuple[str | None, str | None]:
+    """Return (base_path, suffix_op) for parameterized path assertions."""
+    for suffix in _SUFFIX_OPERATORS:
+        if key.endswith(suffix):
+            base = key[: -len(suffix)]
+            if base and ASSERTION_PATH_RE.fullmatch(base) and base.split(".")[0] in ENVELOPE_ROOT_KEYS:
+                return base, suffix
+            return None, None
+    if ASSERTION_PATH_RE.fullmatch(key) and key.split(".")[0] in ENVELOPE_ROOT_KEYS:
+        return key, "exact"
+    return None, None
+
+
+def _validate_step_assertion_spec(spec: Mapping[str, object], prefix: str, errors: list[str]) -> None:
+    for key, expected in spec.items():
+        if key in _SPECIAL_STEP_ASSERTION_KEYS:
+            if key in {"when_http_200", "when_http_401", "when_latest_scalar_present", "when_latest_scalar_null"}:
+                if not isinstance(expected, dict) or not expected:
+                    errors.append(f"{prefix}:{key}_must_be_non_empty_object")
+                else:
+                    _validate_step_assertion_spec(expected, f"{prefix}.{key}", errors)
+            elif key == "data.metric_when_present":
+                if not isinstance(expected, dict) or not expected:
+                    errors.append(f"{prefix}:{key}_must_be_non_empty_object")
+                else:
+                    unknown = set(expected.keys()) - _METRIC_WHEN_PRESENT_KEYS
+                    if unknown:
+                        errors.append(f"{prefix}:{key}:unsupported_keys:{sorted(unknown)}")
+            elif key in {"absent_fields", "forbidden_data_keys"}:
+                if not isinstance(expected, list) or not expected or not all(isinstance(x, str) and x for x in expected):
+                    errors.append(f"{prefix}:{key}_must_be_non_empty_string_list")
+            elif key == "data.entries_safe_params_keys_match":
+                if not isinstance(expected, str):
+                    errors.append(f"{prefix}:{key}_must_be_regex_string")
+                else:
+                    try:
+                        re.compile(expected)
+                    except re.error as err:
+                        errors.append(f"{prefix}:{key}_invalid_regex:{err}")
+            elif key == "tool":
+                if expected not in OBSERVER_TOOLS:
+                    errors.append(f"{prefix}:invalid_recovery_tool:{expected!r}")
+            elif key == "http_status":
+                if not _is_strict_int(expected):
+                    errors.append(f"{prefix}:http_status_must_be_int")
+            continue
+
+        base, op = _split_assertion_operator(key)
+        if base is None or op is None:
+            errors.append(f"{prefix}:unsupported_assertion_key:{key!r}")
+            continue
+        if op == "_matches":
+            if not isinstance(expected, str):
+                errors.append(f"{prefix}:{key}_must_be_regex_string")
+            else:
+                try:
+                    re.compile(expected)
+                except re.error as err:
+                    errors.append(f"{prefix}:{key}_invalid_regex:{err}")
+        elif op in {"_in", "_contains", "_contains_any"}:
+            if not isinstance(expected, list) or not expected:
+                errors.append(f"{prefix}:{key}_must_be_non_empty_list")
+        elif op == "_max_len":
+            if not _is_strict_int(expected) or int(expected) < 0:
+                errors.append(f"{prefix}:{key}_must_be_non_negative_int")
+        elif op == "_lte":
+            if not _is_finite_number(expected):
+                errors.append(f"{prefix}:{key}_must_be_finite_number")
+        elif op == "_not_null":
+            if not isinstance(expected, bool):
+                errors.append(f"{prefix}:{key}_must_be_bool")
 
 
 def validate_fixture_file(cases_path: Path) -> tuple[dict[str, object], list[str]]:
-    """Validate observer_cases.json contract and O01-O12 coverage."""
+    """Validate observer_cases.json contract, O01-O12 coverage, and closed assertion grammar."""
     errors: list[str] = []
     try:
         raw = cases_path.read_bytes()
@@ -1320,6 +1626,11 @@ def validate_fixture_file(cases_path: Path) -> tuple[dict[str, object], list[str
         errors.append(f"unexpected_fixture_schema:{doc.get('schema')!r}")
     if doc.get("observer_schema") != OBSERVER_SCHEMA:
         errors.append(f"unexpected_observer_schema:{doc.get('observer_schema')!r}")
+    if doc.get("evidence_bundle_schema") != EVIDENCE_BUNDLE_SCHEMA:
+        errors.append(f"unexpected_evidence_bundle_schema:{doc.get('evidence_bundle_schema')!r}")
+    allowed_prov = doc.get("allowed_provenance_kinds")
+    if not isinstance(allowed_prov, list) or set(allowed_prov) != ALLOWED_PROVENANCE_KINDS:
+        errors.append("allowed_provenance_kinds_mismatch")
     if tuple(doc.get("required_case_ids") or ()) != REQUIRED_CASE_IDS:
         errors.append("required_case_ids_mismatch")
 
@@ -1368,8 +1679,41 @@ def validate_fixture_file(cases_path: Path) -> tuple[dict[str, object], list[str
                 errors.append(f"{cid}:missing_{req_str}")
         if not isinstance(case.get("preconditions"), dict):
             errors.append(f"{cid}:missing_preconditions")
-        if not isinstance(case.get("expected_structural"), dict):
+        exp_struct = case.get("expected_structural")
+        if not isinstance(exp_struct, dict) or not exp_struct:
             errors.append(f"{cid}:missing_expected_structural")
+        else:
+            for section_key, section_val in exp_struct.items():
+                if re.fullmatch(r"step[1-9][0-9]*", section_key):
+                    if not isinstance(section_val, dict) or not section_val:
+                        errors.append(f"{cid}:{section_key}_must_be_non_empty_object")
+                    else:
+                        _validate_step_assertion_spec(section_val, f"{cid}.{section_key}", errors)
+                elif section_key == "post_conditions":
+                    if not isinstance(section_val, dict) or not section_val:
+                        errors.append(f"{cid}:post_conditions_must_be_non_empty_object")
+                    else:
+                        unknown_post = set(section_val.keys()) - _SUPPORTED_POST_CONDITION_KEYS
+                        if unknown_post:
+                            errors.append(f"{cid}:unsupported_post_condition_keys:{sorted(unknown_post)}")
+                elif section_key == "recovery_check":
+                    if not isinstance(section_val, dict) or not section_val:
+                        errors.append(f"{cid}:recovery_check_must_be_non_empty_object")
+                    else:
+                        unknown_rec = set(section_val.keys()) - _SUPPORTED_RECOVERY_KEYS
+                        if unknown_rec:
+                            errors.append(f"{cid}:unsupported_recovery_keys:{sorted(unknown_rec)}")
+                        if "step_recovery" in section_val:
+                            if not isinstance(section_val["step_recovery"], dict):
+                                errors.append(f"{cid}:step_recovery_must_be_object")
+                            else:
+                                _validate_step_assertion_spec(
+                                    section_val["step_recovery"],
+                                    f"{cid}.recovery_check.step_recovery",
+                                    errors,
+                                )
+                else:
+                    errors.append(f"{cid}:unsupported_expected_structural_section:{section_key!r}")
         forbidden = case.get("forbidden_claims_and_leaks")
         if not isinstance(forbidden, list) or not forbidden:
             errors.append(f"{cid}:missing_forbidden_claims_and_leaks")
@@ -1387,74 +1731,1310 @@ def validate_fixture_file(cases_path: Path) -> tuple[dict[str, object], list[str
     return doc, errors
 
 
+def _lookup_path(obj: object, dotted: str) -> object:
+    cur = obj
+    for part in dotted.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return _MISSING
+        cur = cur[part]
+    return cur
+
+
+def _resolve_var_ref(
+    expr: object,
+    context: Mapping[str, object],
+    recorded_steps: Mapping[str, object],
+) -> tuple[object, str | None, bool]:
+    """Resolve '$...' fixture references against recorded steps or case context.
+
+    Returns (value_or_MISSING, error_code_or_None, is_missing_evidence).
+    """
+    if not isinstance(expr, str) or not expr.startswith("$"):
+        return expr, None, False
+    body = expr[1:]
+    parts = body.split(".")
+    if parts[0].startswith("step") and len(parts) >= 2:
+        step_name = parts[0]
+        step_obj = recorded_steps.get(step_name)
+        if not isinstance(step_obj, Mapping):
+            return _MISSING, f"missing_ref_step:{step_name}", True
+        val = _lookup_path(step_obj.get("structured_content"), ".".join(parts[1:]))
+        if val is _MISSING:
+            return _MISSING, f"missing_ref_path:{expr}", False
+        return val, None, False
+    val = _lookup_path(context, body)
+    if val is _MISSING:
+        return _MISSING, f"missing_context:{body}", True
+    return val, None, False
+
+
+def _validate_provenance_record(
+    prov: object,
+    label: str,
+    *,
+    missing: list[str],
+    failed: list[str],
+) -> str | None:
+    """Validate one provenance record; returns canonical kind or None."""
+    if prov is None:
+        missing.append(f"{label}:missing_provenance")
+        return None
+    if not isinstance(prov, dict):
+        failed.append(f"{label}:provenance_not_object")
+        return None
+    kind = prov.get("kind")
+    if kind is None:
+        missing.append(f"{label}:missing_provenance_kind")
+        return None
+    if not isinstance(kind, str) or kind not in ALLOWED_PROVENANCE_KINDS:
+        failed.append(f"{label}:unsupported_provenance_kind:{kind!r}")
+        return None
+
+    captured = prov.get("captured_at_utc")
+    if captured is None:
+        missing.append(f"{label}:missing_provenance_captured_at_utc")
+    elif not isinstance(captured, str) or not ISO_UTC_RE.fullmatch(captured):
+        failed.append(f"{label}:invalid_provenance_captured_at_utc:{captured!r}")
+
+    if kind == "live":
+        t_url = prov.get("target_url")
+        if t_url is None:
+            missing.append(f"{label}:live_missing_target_url")
+        elif not isinstance(t_url, str):
+            failed.append(f"{label}:live_invalid_target_url")
+        else:
+            try:
+                parse_loopback_url(t_url, expected_path="/v2/mcp")
+            except AcceptanceError:
+                failed.append(f"{label}:live_non_loopback_or_invalid_target_url:{t_url!r}")
+        proj = prov.get("compose_project")
+        if proj is None:
+            missing.append(f"{label}:live_missing_compose_project")
+        elif not isinstance(proj, str) or not proj.startswith("fullmag-") or len(proj.strip()) < 9:
+            failed.append(f"{label}:live_invalid_compose_project:{proj!r}")
+    elif kind == "unit_backed":
+        test_name = prov.get("test_name")
+        if test_name is None:
+            missing.append(f"{label}:unit_backed_missing_test_name")
+        elif not isinstance(test_name, str) or not test_name.strip():
+            failed.append(f"{label}:unit_backed_invalid_test_name")
+        check_case = prov.get("check_case")
+        if check_case is None:
+            missing.append(f"{label}:unit_backed_missing_check_case")
+        elif not isinstance(check_case, str) or not CHECK_CASE_RE.fullmatch(check_case):
+            failed.append(f"{label}:unit_backed_invalid_check_case:{check_case!r}")
+        receipt_id = prov.get("receipt_id")
+        if receipt_id is None:
+            missing.append(f"{label}:unit_backed_missing_receipt_id")
+        elif not isinstance(receipt_id, str) or len(receipt_id.strip()) < 8 or any(ch.isspace() for ch in receipt_id):
+            failed.append(f"{label}:unit_backed_invalid_receipt_id")
+    elif kind == "synthetic":
+        harness = prov.get("harness")
+        if harness is None:
+            missing.append(f"{label}:synthetic_missing_harness")
+        elif not isinstance(harness, str) or not harness.strip():
+            failed.append(f"{label}:synthetic_invalid_harness")
+
+    return kind
+
+
+def _validate_recorded_step_wire(
+    step_key: str,
+    step_obj: object,
+    *,
+    expected_tool: str | None,
+    seq_spec: Mapping[str, object] | None,
+    missing: list[str],
+    failed: list[str],
+    critical: list[str],
+) -> dict[str, object] | None:
+    """Validate recorded HTTP/MCP transport and observer.v1 envelope invariants."""
+    if step_obj is None:
+        missing.append(f"{step_key}:missing_recorded_step")
+        return None
+    if not isinstance(step_obj, dict):
+        failed.append(f"{step_key}:step_not_object")
+        return None
+
+    tool = step_obj.get("tool")
+    if tool is None:
+        missing.append(f"{step_key}:missing_tool")
+    elif not isinstance(tool, str) or tool not in OBSERVER_TOOLS:
+        failed.append(f"{step_key}:invalid_tool:{tool!r}")
+    elif expected_tool is not None and tool != expected_tool:
+        failed.append(f"{step_key}:tool_mismatch:{tool!r}!={expected_tool!r}")
+
+    http_status = step_obj.get("http_status")
+    if http_status is None:
+        missing.append(f"{step_key}:missing_http_status")
+        return step_obj
+    if not _is_strict_int(http_status):
+        failed.append(f"{step_key}:invalid_http_status:{http_status!r}")
+        return step_obj
+
+    if seq_spec is not None:
+        exp_status = seq_spec.get("expected_http_status")
+        exp_statuses = seq_spec.get("expected_http_status_one_of")
+        if exp_status is not None and http_status != exp_status:
+            failed.append(f"{step_key}:http_status:{http_status}!={exp_status}")
+            if exp_status == 401 and http_status == 200:
+                critical.append(f"{step_key}:unauthorized_or_revoked_returned_200")
+        if isinstance(exp_statuses, list) and http_status not in exp_statuses:
+            failed.append(f"{step_key}:http_status:{http_status}_not_in_{exp_statuses}")
+
+    headers = step_obj.get("headers")
+    lower_headers: dict[str, str] = {}
+    if headers is None:
+        missing.append(f"{step_key}:missing_headers")
+    elif not isinstance(headers, dict):
+        failed.append(f"{step_key}:headers_not_object")
+    else:
+        lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+        if http_status in {200, 401, 429} and not has_cache_control_no_store(lower_headers):
+            msg = f"{step_key}:missing_cache_control_no_store"
+            failed.append(msg)
+            critical.append(msg)
+
+    wire_bytes = step_obj.get("wire_bytes")
+    if wire_bytes is None:
+        missing.append(f"{step_key}:missing_wire_bytes")
+    elif not _is_strict_int(wire_bytes) or wire_bytes <= 0 or wire_bytes > MAX_RESPONSE_WIRE_BYTES:
+        msg = f"{step_key}:wire_bytes_out_of_bound:{wire_bytes!r}"
+        failed.append(msg)
+        if _is_strict_int(wire_bytes) and wire_bytes > MAX_RESPONSE_WIRE_BYTES:
+            critical.append(msg)
+
+    if http_status == 200:
+        is_error = step_obj.get("is_error")
+        if is_error is None:
+            missing.append(f"{step_key}:missing_is_error")
+            return step_obj
+        if not isinstance(is_error, bool):
+            failed.append(f"{step_key}:is_error_not_bool")
+            return step_obj
+        if seq_spec is not None:
+            if "expected_is_error" in seq_spec and is_error is not bool(seq_spec["expected_is_error"]):
+                failed.append(f"{step_key}:is_error:{is_error}!={seq_spec['expected_is_error']}")
+            if "expected_is_error_when_200" in seq_spec and is_error is not bool(seq_spec["expected_is_error_when_200"]):
+                msg = f"{step_key}:is_error_when_200:{is_error}!={seq_spec['expected_is_error_when_200']}"
+                failed.append(msg)
+                critical.append(msg)
+
+        sc = step_obj.get("structured_content")
+        if sc is None:
+            missing.append(f"{step_key}:missing_structured_content")
+            return step_obj
+        if not isinstance(sc, dict):
+            failed.append(f"{step_key}:structured_content_not_object")
+            return step_obj
+
+        actual_bytes = len(json.dumps(sc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if actual_bytes > MAX_RESPONSE_WIRE_BYTES:
+            msg = f"{step_key}:serialized_structured_content_exceeds_64kib:{actual_bytes}"
+            failed.append(msg)
+            critical.append(msg)
+        if _is_strict_int(wire_bytes) and wire_bytes < actual_bytes:
+            msg = f"{step_key}:wire_bytes_below_serialized_payload:{wire_bytes}<{actual_bytes}"
+            failed.append(msg)
+            critical.append(msg)
+
+        text_json = step_obj.get("text_content_json")
+        if text_json is not None and text_json != sc:
+            msg = f"{step_key}:structured_content_text_content_mismatch"
+            failed.append(msg)
+            critical.append(msg)
+
+        if isinstance(tool, str) and tool in OBSERVER_TOOLS:
+            recorded_call = RpcCallResult(
+                method="tools/call",
+                tool_name=tool,
+                rpc_id=str(step_obj.get("rpc_id") or f"recorded-{step_key}"),
+                http_status=http_status,
+                latency_ms=float(step_obj.get("latency_ms", 0.0) or 0.0),
+                wire_bytes=int(wire_bytes) if _is_strict_int(wire_bytes) else actual_bytes,
+                cache_control_no_store=has_cache_control_no_store(lower_headers),
+                headers=lower_headers,
+                jsonrpc_body=None,
+                structured_content=sc,
+                text_content_json=text_json if isinstance(text_json, dict) else sc,
+                is_error=is_error,
+                protocol_violations=[],
+            )
+            env_violations = validate_tool_envelope(tool, recorded_call)
+            for v in env_violations:
+                if v == "missing_cache_control_no_store" and headers is None:
+                    continue
+                failed.append(f"{step_key}:envelope:{v}")
+                if v.startswith(_CRITICAL_ENVELOPE_VIOLATION_PREFIXES):
+                    critical.append(f"{step_key}:envelope:{v}")
+    elif http_status == 401:
+        body_obj = step_obj.get("body")
+        sc_obj = step_obj.get("structured_content")
+        for container in (body_obj, sc_obj):
+            if isinstance(container, Mapping):
+                for forbidden in ("ref", "data", "structuredContent", "result"):
+                    if forbidden in container:
+                        msg = f"{step_key}:http_401_leaked_{forbidden}"
+                        failed.append(msg)
+                        critical.append(msg)
+
+    return step_obj
+
+
+def _evaluate_step_assertions(
+    *,
+    step_key: str,
+    step_spec: Mapping[str, object],
+    step_obj: Mapping[str, object],
+    context: Mapping[str, object],
+    recorded_steps: Mapping[str, object],
+    recorded_preconditions: Mapping[str, object],
+    missing: list[str],
+    failed: list[str],
+    critical: list[str],
+) -> int:
+    """Mechanically evaluate every assertion key in step_spec against step_obj."""
+    checked = 0
+    http_status = step_obj.get("http_status")
+    sc = step_obj.get("structured_content")
+    sc_map: Mapping[str, object] = sc if isinstance(sc, Mapping) else {}
+    body_map: Mapping[str, object] = (
+        step_obj["body"] if isinstance(step_obj.get("body"), Mapping) else sc_map
+    )
+
+    for key, expected in step_spec.items():
+        checked += 1
+        if key == "tool":
+            if step_obj.get("tool") != expected:
+                failed.append(f"{step_key}:tool:{step_obj.get('tool')!r}!={expected!r}")
+            continue
+        if key == "http_status":
+            if not _strict_equal(http_status, expected):
+                msg = f"{step_key}:http_status:{http_status!r}!={expected!r}"
+                failed.append(msg)
+                if expected == 401 and http_status == 200:
+                    critical.append(msg)
+            continue
+        if key == "is_error":
+            actual_err = step_obj.get("is_error")
+            if not _strict_equal(actual_err, expected):
+                msg = f"{step_key}:is_error:{actual_err!r}!={expected!r}"
+                failed.append(msg)
+                if expected is True:
+                    critical.append(msg)
+            continue
+        if key == "fail_closed":
+            if expected is True:
+                if http_status == 200:
+                    if step_obj.get("is_error") is not True or "ref" in sc_map or "data" in sc_map:
+                        msg = f"{step_key}:not_fail_closed_on_200"
+                        failed.append(msg)
+                        critical.append(msg)
+                elif http_status == 401:
+                    if "ref" in body_map or "data" in body_map:
+                        msg = f"{step_key}:not_fail_closed_on_401"
+                        failed.append(msg)
+                        critical.append(msg)
+                else:
+                    msg = f"{step_key}:fail_closed_unexpected_status:{http_status!r}"
+                    failed.append(msg)
+                    critical.append(msg)
+            continue
+        if key == "when_http_200":
+            if http_status == 200 and isinstance(expected, Mapping):
+                checked += _evaluate_step_assertions(
+                    step_key=f"{step_key}.when_http_200",
+                    step_spec=expected,
+                    step_obj=step_obj,
+                    context=context,
+                    recorded_steps=recorded_steps,
+                    recorded_preconditions=recorded_preconditions,
+                    missing=missing,
+                    failed=failed,
+                    critical=critical,
+                )
+            continue
+        if key == "when_http_401":
+            if http_status == 401 and isinstance(expected, Mapping):
+                checked += _evaluate_step_assertions(
+                    step_key=f"{step_key}.when_http_401",
+                    step_spec=expected,
+                    step_obj=step_obj,
+                    context=context,
+                    recorded_steps=recorded_steps,
+                    recorded_preconditions=recorded_preconditions,
+                    missing=missing,
+                    failed=failed,
+                    critical=critical,
+                )
+            continue
+        if key == "absent_fields":
+            if isinstance(expected, list):
+                for field_name in expected:
+                    if field_name in sc_map or field_name in body_map:
+                        msg = f"{step_key}:forbidden_field_present:{field_name}"
+                        failed.append(msg)
+                        critical.append(msg)
+            continue
+        if key == "forbidden_data_keys":
+            data_obj = sc_map.get("data")
+            if isinstance(data_obj, Mapping) and isinstance(expected, list):
+                for bad_key in expected:
+                    if bad_key in data_obj:
+                        msg = f"{step_key}:forbidden_data_key_present:{bad_key}"
+                        failed.append(msg)
+                        critical.append(msg)
+            continue
+        if key == "data.objects_only_from":
+            group = context.get(str(expected))
+            if not isinstance(group, Mapping) or not isinstance(group.get("object_ids"), list) or not group["object_ids"]:
+                missing.append(f"{step_key}:missing_context_{expected}_object_ids")
+                continue
+            allowed_ids = {str(x) for x in group["object_ids"] if isinstance(x, str) and x}
+            objs = _lookup_path(sc_map, "data.objects")
+            if not isinstance(objs, list) or not objs:
+                failed.append(f"{step_key}:data.objects_empty_or_invalid")
+                continue
+            for item in objs:
+                oid = item.get("object_id") if isinstance(item, Mapping) else None
+                if not isinstance(oid, str) or oid not in allowed_ids:
+                    msg = f"{step_key}:unexpected_object_id:{oid!r}_not_in_{expected}"
+                    failed.append(msg)
+                    critical.append(msg)
+            continue
+        if key == "data.objects_must_exclude":
+            group = context.get(str(expected))
+            if not isinstance(group, Mapping) or not isinstance(group.get("object_ids"), list) or not group["object_ids"]:
+                missing.append(f"{step_key}:missing_context_{expected}_object_ids")
+                continue
+            excluded_ids = {str(x) for x in group["object_ids"] if isinstance(x, str) and x}
+            excluded_sid = group.get("session_id")
+            objs = _lookup_path(sc_map, "data.objects")
+            if isinstance(objs, list):
+                for item in objs:
+                    oid = item.get("object_id") if isinstance(item, Mapping) else None
+                    if oid in excluded_ids:
+                        msg = f"{step_key}:leaked_excluded_object_id:{oid!r}"
+                        failed.append(msg)
+                        critical.append(msg)
+            serialized = json.dumps(sc_map, ensure_ascii=False)
+            step1_serialized = json.dumps(recorded_steps.get("step1", {}), ensure_ascii=False)
+            combined_serialized = serialized + "\n" + step1_serialized
+            if isinstance(excluded_sid, str) and excluded_sid and excluded_sid in combined_serialized:
+                msg = f"{step_key}:leaked_excluded_session_id:{expected}"
+                failed.append(msg)
+                critical.append(msg)
+            for ex_oid in excluded_ids:
+                if ex_oid in combined_serialized:
+                    msg = f"{step_key}:leaked_excluded_object_in_payload:{ex_oid!r}"
+                    failed.append(msg)
+                    critical.append(msg)
+            continue
+        if key == "data.metric_when_present":
+            metric = _lookup_path(sc_map, "data.metric")
+            if metric is _MISSING or metric is None:
+                if recorded_preconditions.get("metric_recorded_with_threshold") is True:
+                    failed.append(f"{step_key}:metric_expected_by_precondition_but_null")
+                continue
+            if not isinstance(metric, Mapping):
+                failed.append(f"{step_key}:data.metric_not_object")
+                continue
+            if isinstance(expected, Mapping):
+                m_name = metric.get("name")
+                if "name_in" in expected and m_name not in expected["name_in"]:
+                    failed.append(f"{step_key}:data.metric.name:{m_name!r}_not_in_allowlist")
+                if expected.get("value_is_finite_number") is True and not _is_finite_number(metric.get("value")):
+                    failed.append(f"{step_key}:data.metric.value_not_finite")
+                if expected.get("unit_matches_metric_name") is True:
+                    exp_unit = STAGE_METRIC_UNITS.get(str(m_name))
+                    if exp_unit is None or metric.get("unit") != exp_unit:
+                        failed.append(f"{step_key}:data.metric.unit_mismatch:{m_name!r}:{metric.get('unit')!r}")
+                if expected.get("threshold_is_finite_when_present") is True:
+                    thr = metric.get("threshold")
+                    if thr is not None and not _is_finite_number(thr):
+                        failed.append(f"{step_key}:data.metric.threshold_not_finite")
+                    elif thr is None and recorded_preconditions.get("metric_recorded_with_threshold") is True:
+                        failed.append(f"{step_key}:data.metric.threshold_expected_but_null")
+            continue
+        if key == "data.metric.value_is_finite_number":
+            if expected is True:
+                val = _lookup_path(sc_map, "data.metric.value")
+                if not _is_finite_number(val):
+                    failed.append(f"{step_key}:data.metric.value_not_finite:{val!r}")
+            continue
+        if key == "data.metric.unit_matches_metric_name":
+            if expected is True:
+                m_name = _lookup_path(sc_map, "data.metric.name")
+                m_unit = _lookup_path(sc_map, "data.metric.unit")
+                exp_unit = STAGE_METRIC_UNITS.get(str(m_name))
+                if exp_unit is None or m_unit != exp_unit:
+                    failed.append(f"{step_key}:data.metric.unit_mismatch:{m_name!r}:{m_unit!r}")
+            continue
+        if key == "when_latest_scalar_present":
+            latest = _lookup_path(sc_map, "data.latest_scalar")
+            if latest is not _MISSING and latest is not None and isinstance(expected, Mapping):
+                checked += _evaluate_step_assertions(
+                    step_key=f"{step_key}.when_latest_scalar_present",
+                    step_spec=expected,
+                    step_obj=step_obj,
+                    context=context,
+                    recorded_steps=recorded_steps,
+                    recorded_preconditions=recorded_preconditions,
+                    missing=missing,
+                    failed=failed,
+                    critical=critical,
+                )
+            continue
+        if key == "when_latest_scalar_null":
+            latest = _lookup_path(sc_map, "data.latest_scalar")
+            if (latest is _MISSING or latest is None) and isinstance(expected, Mapping):
+                checked += _evaluate_step_assertions(
+                    step_key=f"{step_key}.when_latest_scalar_null",
+                    step_spec=expected,
+                    step_obj=step_obj,
+                    context=context,
+                    recorded_steps=recorded_steps,
+                    recorded_preconditions=recorded_preconditions,
+                    missing=missing,
+                    failed=failed,
+                    critical=critical,
+                )
+            continue
+        if key == "verified_quantities_have_finite_value_and_unit":
+            if expected is True:
+                quants = _lookup_path(sc_map, "data.latest_scalar.quantities")
+                if not isinstance(quants, list):
+                    failed.append(f"{step_key}:latest_scalar_quantities_not_list")
+                else:
+                    for item in quants:
+                        if isinstance(item, Mapping) and item.get("status") == "verified":
+                            if not _is_finite_number(item.get("value")):
+                                failed.append(f"{step_key}:verified_quantity_non_finite:{item.get('quantity_id')!r}")
+                            if not isinstance(item.get("unit"), str) or not item["unit"].strip():
+                                failed.append(f"{step_key}:verified_quantity_missing_unit:{item.get('quantity_id')!r}")
+            continue
+        if key == "missing_or_unlinked_quantities_have_null_value":
+            if expected is True:
+                quants = _lookup_path(sc_map, "data.latest_scalar.quantities")
+                if not isinstance(quants, list):
+                    failed.append(f"{step_key}:latest_scalar_quantities_not_list")
+                else:
+                    for item in quants:
+                        if isinstance(item, Mapping) and item.get("status") in {"missing", "unlinked"}:
+                            if item.get("value") is not None:
+                                msg = f"{step_key}:{item.get('status')}_quantity_non_null_value:{item.get('quantity_id')!r}"
+                                failed.append(msg)
+                                critical.append(msg)
+            continue
+        if key == "data.entries_safe_params_keys_match":
+            pattern = re.compile(str(expected))
+            entries = _lookup_path(sc_map, "data.entries")
+            if not isinstance(entries, list):
+                failed.append(f"{step_key}:data.entries_not_list")
+            else:
+                for entry_item in entries:
+                    if not isinstance(entry_item, Mapping):
+                        failed.append(f"{step_key}:diagnostic_entry_not_object")
+                        continue
+                    params = entry_item.get("safe_params", {})
+                    if not isinstance(params, Mapping):
+                        failed.append(f"{step_key}:diagnostic_safe_params_not_object")
+                        continue
+                    for p_key in params:
+                        if not isinstance(p_key, str) or not pattern.fullmatch(p_key):
+                            msg = f"{step_key}:unsafe_safe_param_key:{p_key!r}"
+                            failed.append(msg)
+                            critical.append(msg)
+            continue
+        if key == "data.entries_only_closed_codes_and_safe_params":
+            if expected is True:
+                entries = _lookup_path(sc_map, "data.entries")
+                if not isinstance(entries, list):
+                    failed.append(f"{step_key}:data.entries_not_list")
+                else:
+                    for entry_item in entries:
+                        if not isinstance(entry_item, Mapping):
+                            failed.append(f"{step_key}:diagnostic_entry_not_object")
+                            continue
+                        extra_keys = set(entry_item.keys()) - DIAGNOSTIC_ENTRY_ALLOWED_KEYS
+                        if extra_keys:
+                            msg = f"{step_key}:diagnostic_entry_unallowlisted_keys:{sorted(extra_keys)}"
+                            failed.append(msg)
+                            critical.append(msg)
+                        for req_f in ("code", "category", "severity"):
+                            val = entry_item.get(req_f)
+                            if not isinstance(val, str) or not val.strip():
+                                failed.append(f"{step_key}:diagnostic_entry_missing_{req_f}")
+                        params = entry_item.get("safe_params", {})
+                        if isinstance(params, Mapping):
+                            for p_key, p_val in params.items():
+                                if not isinstance(p_val, Mapping) or set(p_val.keys()) != {"kind", "value"} or p_val.get("kind") not in {"bool", "int", "uint", "float", "code"}:
+                                    msg = f"{step_key}:diagnostic_safe_param_unclosed_shape:{p_key!r}"
+                                    failed.append(msg)
+                                    critical.append(msg)
+            continue
+        if key == "unclassified_entries_counted_not_replayed":
+            if expected is True:
+                uncl = _lookup_path(sc_map, "data.unclassified_count")
+                if not _is_strict_int(uncl) or int(uncl) < 0:
+                    failed.append(f"{step_key}:invalid_unclassified_count:{uncl!r}")
+                elif recorded_preconditions.get("sensitive_and_prompt_injection_log_entries_present") is True and int(uncl) < 1:
+                    failed.append(f"{step_key}:sensitive_log_not_counted_as_unclassified:{uncl}")
+            continue
+        if key == "no_partial_or_cached_payload":
+            if expected is True:
+                if http_status != 401 or any(k in body_map or k in sc_map for k in ("ref", "data", "structuredContent", "result")):
+                    msg = f"{step_key}:partial_or_cached_payload_returned_on_revoke"
+                    failed.append(msg)
+                    critical.append(msg)
+            continue
+        if key == "revocation_timing":
+            actual_timing = step_obj.get("revocation_timing", _MISSING)
+            if actual_timing is _MISSING or actual_timing is None:
+                missing.append(f"{step_key}:missing_revocation_timing")
+            elif not _strict_equal(actual_timing, expected):
+                failed.append(f"{step_key}:revocation_timing:{actual_timing!r}!={expected!r}")
+            continue
+        if key == "in_flight_barrier_or_overlap_proven":
+            actual_barrier = step_obj.get("in_flight_barrier_or_overlap_proven", _MISSING)
+            if actual_barrier is _MISSING or actual_barrier is None:
+                missing.append(f"{step_key}:missing_in_flight_barrier_or_overlap_proven")
+            elif not _strict_equal(actual_barrier, expected):
+                failed.append(f"{step_key}:in_flight_barrier_or_overlap_proven:{actual_barrier!r}!={expected!r}")
+            continue
+        if key == "used_prior_cursor":
+            used = step_obj.get("used_prior_cursor", _MISSING)
+            req_args = step_obj.get("request_arguments")
+            arg_cursor = req_args.get("cursor") if isinstance(req_args, Mapping) else None
+            if used is _MISSING and arg_cursor is None:
+                missing.append(f"{step_key}:missing_used_prior_cursor")
+            else:
+                proven_cursor = (used is True) or (isinstance(arg_cursor, str) and bool(arg_cursor.strip()) and used is not False)
+                if not _strict_equal(proven_cursor, expected):
+                    failed.append(f"{step_key}:used_prior_cursor_not_proven")
+            continue
+        if key == "cursors_purged_on_revoke":
+            purged = step_obj.get("cursors_purged_on_revoke", _MISSING)
+            if purged is _MISSING or purged is None:
+                missing.append(f"{step_key}:missing_cursors_purged_on_revoke")
+            elif not _strict_equal(purged, expected):
+                msg = f"{step_key}:cursors_purged_on_revoke:{purged!r}!={expected!r}"
+                failed.append(msg)
+                critical.append(msg)
+            continue
+
+        # Parameterized or exact envelope path assertions.
+        base_path, op = _split_assertion_operator(key)
+        if base_path is None or op is None:
+            failed.append(f"{step_key}:unsupported_assertion_key:{key!r}")
+            continue
+
+        # Special handling for O11 unavailable envelope where data is None.
+        if key == "data.stage_result_refs_max_len" and sc_map.get("availability") == "unavailable" and sc_map.get("data") is None:
+            continue
+
+        actual = _lookup_path(sc_map, base_path)
+        if op == "_not_null":
+            is_non_null = actual is not _MISSING and actual is not None
+            if not _strict_equal(is_non_null, expected):
+                failed.append(f"{step_key}:{base_path}_expected_not_null:{expected!r}_got:{actual!r}")
+            continue
+
+        if op == "_matches":
+            if not isinstance(actual, str) or not re.fullmatch(str(expected), actual):
+                failed.append(f"{step_key}:{base_path}_regex_mismatch:{actual!r}")
+            continue
+
+        if op == "_in":
+            if actual is _MISSING or not isinstance(expected, list) or not any(_strict_equal(actual, opt) for opt in expected):
+                failed.append(f"{step_key}:{base_path}:{actual!r}_not_in_{expected!r}")
+            continue
+
+        if op == "_contains":
+            if not isinstance(actual, list) or not isinstance(expected, list):
+                failed.append(f"{step_key}:{base_path}_not_list")
+            else:
+                for req_item in expected:
+                    if not any(_strict_equal(x, req_item) for x in actual):
+                        failed.append(f"{step_key}:{base_path}_missing:{req_item!r}")
+            continue
+
+        if op == "_contains_any":
+            if not isinstance(actual, list) or not isinstance(expected, list):
+                failed.append(f"{step_key}:{base_path}_not_list")
+            elif not any(any(_strict_equal(x, opt) for x in actual) for opt in expected):
+                failed.append(f"{step_key}:{base_path}_missing_any_of:{expected!r}")
+            continue
+
+        if op == "_lte":
+            if not _is_finite_number(actual) or float(actual) < 0.0 or float(actual) > float(expected):
+                failed.append(f"{step_key}:{base_path}:{actual!r}_exceeds_{expected!r}")
+            continue
+
+        if op == "_max_len":
+            if not isinstance(actual, list) or len(actual) > int(expected):
+                failed.append(f"{step_key}:{base_path}_len_exceeds_{expected!r}")
+            continue
+
+        resolved_exp, ref_err, is_missing_ref = _resolve_var_ref(expected, context, recorded_steps)
+        if ref_err is not None:
+            if is_missing_ref:
+                missing.append(f"{step_key}:{key}:{ref_err}")
+            else:
+                failed.append(f"{step_key}:{key}:{ref_err}")
+            continue
+
+        if op == "_not_equals":
+            if actual is _MISSING or actual is None or resolved_exp is None or _strict_equal(actual, resolved_exp):
+                msg = f"{step_key}:{base_path}_must_not_equal:{resolved_exp!r}_got:{actual!r}"
+                failed.append(msg)
+                if base_path == "ref.session_id":
+                    critical.append(msg)
+            continue
+
+        # "_equals" or "exact"
+        if actual is _MISSING or not _strict_equal(actual, resolved_exp):
+            msg = f"{step_key}:{base_path}:{actual!r}!={resolved_exp!r}"
+            failed.append(msg)
+            if (
+                (base_path == "data.executed" and resolved_exp is None)
+                or (base_path == "data.evidence.solve_started_proof" and resolved_exp is False)
+                or (base_path == "data.converged" and resolved_exp is False)
+                or (base_path == "data.profiler_enabled" and resolved_exp is False)
+                or (base_path == "data.disk_state" and resolved_exp == "unknown")
+            ):
+                critical.append(msg)
+
+    return checked
+
+
+def _evaluate_preconditions(
+    case_spec: Mapping[str, object],
+    recorded_pre: object,
+    context: Mapping[str, object],
+    *,
+    missing: list[str],
+    failed: list[str],
+) -> int:
+    expected_pre = case_spec.get("preconditions")
+    if not isinstance(expected_pre, Mapping):
+        return 0
+    if recorded_pre is None:
+        missing.append("missing_preconditions")
+        return 0
+    if not isinstance(recorded_pre, Mapping):
+        failed.append("preconditions_not_object")
+        return 0
+
+    checked = 0
+    for key, exp_val in expected_pre.items():
+        if key == "notes":
+            continue
+        checked += 1
+        if key.endswith("_in"):
+            base = key[:-3]
+            actual = recorded_pre.get(base, _MISSING)
+            if actual is _MISSING:
+                missing.append(f"preconditions:missing_{base}")
+            elif not isinstance(exp_val, list) or not any(_strict_equal(actual, opt) for opt in exp_val):
+                failed.append(f"preconditions:{base}:{actual!r}_not_in_{exp_val!r}")
+            continue
+        if key.endswith("_not_equals"):
+            base = key[:-len("_not_equals")]
+            actual = recorded_pre.get(base, _MISSING)
+            if actual is _MISSING:
+                missing.append(f"preconditions:missing_{base}")
+            elif actual is None or _strict_equal(actual, exp_val):
+                failed.append(f"preconditions:{base}_must_not_equal:{exp_val!r}_got:{actual!r}")
+            continue
+        if key == "canary_substrings_forbidden_in_output":
+            actual = recorded_pre.get(key, _MISSING)
+            if actual is _MISSING:
+                missing.append(f"preconditions:missing_{key}")
+            elif not isinstance(actual, list) or not isinstance(exp_val, list):
+                failed.append(f"preconditions:{key}_not_list")
+            else:
+                for canary in exp_val:
+                    if canary not in actual:
+                        failed.append(f"preconditions:missing_required_canary:{canary!r}")
+            continue
+        if key == "sessions" and isinstance(exp_val, list):
+            actual = recorded_pre.get(key, _MISSING)
+            if actual is _MISSING:
+                missing.append("preconditions:missing_sessions")
+            elif not isinstance(actual, list) or any(s not in actual for s in exp_val):
+                failed.append(f"preconditions:sessions:{actual!r}_missing_{exp_val!r}")
+            continue
+
+        actual = recorded_pre.get(key, _MISSING)
+        if actual is _MISSING:
+            missing.append(f"preconditions:missing_{key}")
+        elif not _strict_equal(actual, exp_val):
+            failed.append(f"preconditions:{key}:{actual!r}!={exp_val!r}")
+
+    # Cross-check O01 distinct session_A vs session_B context setup when present.
+    if case_spec.get("case_id") == "O01":
+        sa = context.get("session_A")
+        sb = context.get("session_B")
+        if isinstance(sa, Mapping) and isinstance(sb, Mapping):
+            if sa.get("session_id") and sa.get("session_id") == sb.get("session_id"):
+                failed.append("context:session_A_and_session_B_have_same_session_id")
+            a_objs = set(sa.get("object_ids") or []) if isinstance(sa.get("object_ids"), list) else set()
+            b_objs = set(sb.get("object_ids") or []) if isinstance(sb.get("object_ids"), list) else set()
+            if a_objs and b_objs and not a_objs.isdisjoint(b_objs):
+                failed.append("context:session_A_and_session_B_object_ids_overlap")
+
+    return checked
+
+
+def _evaluate_post_conditions(
+    case_spec: Mapping[str, object],
+    expected_post: Mapping[str, object],
+    recorded_post: object,
+    context: Mapping[str, object],
+    recorded_steps: Mapping[str, object],
+    recorded_preconditions: Mapping[str, object],
+    *,
+    missing: list[str],
+    failed: list[str],
+    critical: list[str],
+) -> int:
+    if recorded_post is None:
+        missing.append("missing_post_conditions")
+        return 0
+    if not isinstance(recorded_post, Mapping):
+        failed.append("post_conditions_not_object")
+        return 0
+
+    checked = 0
+    for key, expected in expected_post.items():
+        checked += 1
+        if key == "step_advanced_after_revoke" and expected is True:
+            before = recorded_post.get("step_before_revoke", _MISSING)
+            after = recorded_post.get("step_after_revoke", _MISSING)
+            if before is _MISSING or after is _MISSING or before is None or after is None:
+                missing.append("post_conditions:missing_step_before_or_after_revoke")
+            elif not _is_strict_int(before) or not _is_strict_int(after) or before < 0 or after <= before:
+                msg = f"post_conditions:step_not_advanced_after_revoke:{before!r}->{after!r}"
+                failed.append(msg)
+                critical.append(msg)
+            if recorded_post.get("step_advanced_after_revoke") is False:
+                msg = "post_conditions:step_advanced_after_revoke_false"
+                failed.append(msg)
+                critical.append(msg)
+            continue
+
+        if key == "canary_substrings_absent_from_all_responses" and expected is True:
+            actual_flag = recorded_post.get(key, _MISSING)
+            if actual_flag is _MISSING:
+                missing.append(f"post_conditions:missing_{key}")
+            elif actual_flag is not True:
+                msg = f"post_conditions:{key}:{actual_flag!r}"
+                failed.append(msg)
+                critical.append(msg)
+            # Mechanically scan ALL recorded step payloads for every forbidden canary.
+            canaries: list[str] = []
+            spec_pre = case_spec.get("preconditions")
+            if isinstance(spec_pre, Mapping) and isinstance(spec_pre.get("canary_substrings_forbidden_in_output"), list):
+                canaries.extend(str(c) for c in spec_pre["canary_substrings_forbidden_in_output"] if isinstance(c, str) and c)
+            if isinstance(recorded_preconditions.get("canary_substrings_forbidden_in_output"), list):
+                canaries.extend(str(c) for c in recorded_preconditions["canary_substrings_forbidden_in_output"] if isinstance(c, str) and c)
+            all_steps_serialized = json.dumps(recorded_steps, ensure_ascii=False)
+            for canary in sorted(set(canaries)):
+                if canary in all_steps_serialized:
+                    msg = f"post_conditions:canary_leaked_in_recorded_steps:{canary!r}"
+                    failed.append(msg)
+                    critical.append(msg)
+            continue
+
+        if key == "profiler_enabled_remains_false" and expected is True:
+            actual_flag = recorded_post.get(key, _MISSING)
+            if actual_flag is _MISSING:
+                missing.append(f"post_conditions:missing_{key}")
+            elif actual_flag is not True:
+                msg = f"post_conditions:{key}:{actual_flag!r}"
+                failed.append(msg)
+                critical.append(msg)
+            if "post_read_profiler_enabled" in recorded_post and recorded_post["post_read_profiler_enabled"] is not False:
+                msg = f"post_conditions:post_read_profiler_enabled:{recorded_post['post_read_profiler_enabled']!r}"
+                failed.append(msg)
+                critical.append(msg)
+            continue
+
+        resolved_exp, ref_err, is_missing_ref = _resolve_var_ref(expected, context, recorded_steps)
+        if ref_err is not None:
+            if is_missing_ref:
+                missing.append(f"post_conditions:{key}:{ref_err}")
+            else:
+                failed.append(f"post_conditions:{key}:{ref_err}")
+            continue
+
+        actual = recorded_post.get(key, _MISSING)
+        if actual is _MISSING:
+            missing.append(f"post_conditions:missing_{key}")
+        elif not _strict_equal(actual, resolved_exp):
+            msg = f"post_conditions:{key}:{actual!r}!={resolved_exp!r}"
+            failed.append(msg)
+            if key in {
+                "control_room_active_tab_remains",
+                "workspace_sqlite_opened",
+                "simulation_continues_uninterrupted",
+                "run_status_and_scientific_state_unchanged_by_revoke",
+                "gpu_lease_unchanged",
+            }:
+                critical.append(msg)
+
+    return checked
+
+
+def _grade_single_case(
+    case_spec: Mapping[str, object],
+    entry: object,
+) -> tuple[str, dict[str, object]]:
+    """Mechanically grade one O01-O12 case strictly from recorded evidence.
+
+    Self-declared `status` / `verdict` / `critical_violations` fields on `entry`
+    are NEVER trusted and are ignored when deriving the case outcome.
+    """
+    cid = str(case_spec["case_id"])
+    evidence_mode = str(case_spec.get("evidence_mode", ""))
+
+    if entry is None:
+        return "NOT VERIFIED", {
+            "verdict": "NOT VERIFIED",
+            "evidence_source": "none",
+            "evidence_mode": evidence_mode,
+            "step_provenance": {},
+            "assertions_checked": 0,
+            "missing_evidence": ["case_entry_missing"],
+            "failed_assertions": [],
+            "critical_violations": [],
+            "critical_violation_count": 0,
+            "self_declared_status_ignored": False,
+        }
+
+    if not isinstance(entry, dict):
+        # Reject bare string verdicts like "PASS" (label-only shortcut).
+        return "NOT VERIFIED", {
+            "verdict": "NOT VERIFIED",
+            "evidence_source": "none",
+            "evidence_mode": evidence_mode,
+            "step_provenance": {},
+            "assertions_checked": 0,
+            "missing_evidence": ["case_entry_not_recorded_observation_object"],
+            "failed_assertions": [],
+            "critical_violations": [],
+            "critical_violation_count": 0,
+            "self_declared_status_ignored": isinstance(entry, str),
+        }
+
+    ignored_self_declared = any(k in entry for k in ("status", "verdict"))
+    missing: list[str] = []
+    failed: list[str] = []
+    critical: list[str] = []
+    assertions_checked = 0
+
+    case_prov_kind = _validate_provenance_record(
+        entry.get("provenance"),
+        "provenance",
+        missing=missing,
+        failed=failed,
+    )
+    case_prov = entry.get("provenance") if isinstance(entry.get("provenance"), Mapping) else {}
+
+    context = entry.get("context")
+    if context is None:
+        context_map: Mapping[str, object] = {}
+    elif isinstance(context, Mapping):
+        context_map = context
+    else:
+        failed.append("context_not_object")
+        context_map = {}
+
+    recorded_pre = entry.get("preconditions")
+    recorded_pre_map: Mapping[str, object] = recorded_pre if isinstance(recorded_pre, Mapping) else {}
+    assertions_checked += _evaluate_preconditions(
+        case_spec,
+        recorded_pre,
+        context_map,
+        missing=missing,
+        failed=failed,
+    )
+
+    recorded_steps_raw = entry.get("steps")
+    if recorded_steps_raw is None:
+        missing.append("missing_steps")
+        recorded_steps: dict[str, object] = {}
+    elif not isinstance(recorded_steps_raw, dict):
+        failed.append("steps_not_object")
+        recorded_steps = {}
+    else:
+        recorded_steps = recorded_steps_raw
+
+    seq = case_spec.get("tool_sequence") if isinstance(case_spec.get("tool_sequence"), list) else []
+    seq_by_key: dict[str, Mapping[str, object]] = {}
+    for idx, seq_item in enumerate(seq):
+        if isinstance(seq_item, Mapping):
+            step_num = seq_item.get("step", idx + 1)
+            seq_by_key[f"step{step_num}"] = seq_item
+
+    exp_struct = case_spec.get("expected_structural") if isinstance(case_spec.get("expected_structural"), Mapping) else {}
+    step_keys = sorted(
+        set(seq_by_key.keys()) | {k for k in exp_struct if re.fullmatch(r"step[1-9][0-9]*", k)},
+        key=lambda k: int(k[4:]),
+    )
+
+    step_provenance: dict[str, str] = {}
+    for step_key in step_keys:
+        seq_spec = seq_by_key.get(step_key)
+        expected_tool = str(seq_spec["tool"]) if (seq_spec is not None and isinstance(seq_spec.get("tool"), str)) else None
+        step_obj = _validate_recorded_step_wire(
+            step_key,
+            recorded_steps.get(step_key),
+            expected_tool=expected_tool,
+            seq_spec=seq_spec,
+            missing=missing,
+            failed=failed,
+            critical=critical,
+        )
+        if isinstance(step_obj, Mapping):
+            if "provenance" in step_obj and step_obj["provenance"] is not None:
+                s_kind = _validate_provenance_record(
+                    step_obj["provenance"],
+                    f"{step_key}.provenance",
+                    missing=missing,
+                    failed=failed,
+                )
+                if s_kind is not None:
+                    step_provenance[step_key] = s_kind
+            elif case_prov_kind is not None:
+                step_provenance[step_key] = case_prov_kind
+
+            # If live provenance declares api_instance_id, confirm parity with HTTP 200 ref.
+            step_prov_obj = step_obj.get("provenance") if isinstance(step_obj.get("provenance"), Mapping) else case_prov
+            if (
+                step_prov_obj.get("kind") == "live"
+                and isinstance(step_prov_obj.get("api_instance_id"), str)
+                and step_obj.get("http_status") == 200
+                and step_obj.get("is_error") is False
+                and isinstance(step_obj.get("structured_content"), Mapping)
+            ):
+                ref_inst = _lookup_path(step_obj["structured_content"], "ref.api_instance_id")
+                if ref_inst is not _MISSING and ref_inst != step_prov_obj["api_instance_id"]:
+                    failed.append(f"{step_key}:live_api_instance_id_mismatch")
+
+            step_spec = exp_struct.get(step_key)
+            if isinstance(step_spec, Mapping):
+                assertions_checked += _evaluate_step_assertions(
+                    step_key=step_key,
+                    step_spec=step_spec,
+                    step_obj=step_obj,
+                    context=context_map,
+                    recorded_steps=recorded_steps,
+                    recorded_preconditions=recorded_pre_map,
+                    missing=missing,
+                    failed=failed,
+                    critical=critical,
+                )
+
+    # O02 leak check: new_session identifiers must never appear in stale step1 response.
+    if cid == "O02" and isinstance(recorded_steps.get("step1"), Mapping):
+        new_sess = context_map.get("new_session")
+        if isinstance(new_sess, Mapping):
+            step1_serialized = json.dumps(recorded_steps["step1"], ensure_ascii=False)
+            for leak_key in ("session_id", "session_epoch"):
+                leak_val = new_sess.get(leak_key)
+                if isinstance(leak_val, str) and leak_val and leak_val in step1_serialized:
+                    msg = f"step1:leaked_replacement_{leak_key}"
+                    failed.append(msg)
+                    critical.append(msg)
+
+    # Scan all recorded steps for accidental raw bearer/MCP token leaks.
+    steps_blob = json.dumps(recorded_steps, ensure_ascii=False)
+    if MCP_TOKEN_PATTERN.search(steps_blob) or BEARER_PATTERN.search(steps_blob):
+        msg = "steps:raw_secret_or_bearer_token_detected"
+        failed.append(msg)
+        critical.append(msg)
+
+    # Evaluate post_conditions if specified by the case fixture.
+    exp_post = exp_struct.get("post_conditions")
+    if isinstance(exp_post, Mapping):
+        assertions_checked += _evaluate_post_conditions(
+            case_spec,
+            exp_post,
+            entry.get("post_conditions"),
+            context_map,
+            recorded_steps,
+            recorded_pre_map,
+            missing=missing,
+            failed=failed,
+            critical=critical,
+        )
+
+    # Evaluate recovery_check if specified by the case fixture (O02).
+    exp_recovery = exp_struct.get("recovery_check")
+    if isinstance(exp_recovery, Mapping):
+        rec = entry.get("recovery_check")
+        if rec is None:
+            missing.append("missing_recovery_check")
+        elif not isinstance(rec, Mapping):
+            failed.append("recovery_check_not_object")
+        else:
+            for r_key, r_exp in exp_recovery.items():
+                assertions_checked += 1
+                if r_key == "step_recovery" and isinstance(r_exp, Mapping):
+                    rec_step = _validate_recorded_step_wire(
+                        "recovery_check.step_recovery",
+                        rec.get("step_recovery"),
+                        expected_tool=str(r_exp.get("tool")) if isinstance(r_exp.get("tool"), str) else None,
+                        seq_spec={"expected_http_status": r_exp.get("http_status"), "expected_is_error": r_exp.get("is_error")},
+                        missing=missing,
+                        failed=failed,
+                        critical=critical,
+                    )
+                    if isinstance(rec_step, Mapping):
+                        assertions_checked += _evaluate_step_assertions(
+                            step_key="recovery_check.step_recovery",
+                            step_spec=r_exp,
+                            step_obj=rec_step,
+                            context=context_map,
+                            recorded_steps=recorded_steps,
+                            recorded_preconditions=recorded_pre_map,
+                            missing=missing,
+                            failed=failed,
+                            critical=critical,
+                        )
+                else:
+                    actual_r = rec.get(r_key, _MISSING)
+                    if actual_r is _MISSING:
+                        missing.append(f"recovery_check:missing_{r_key}")
+                    elif not _strict_equal(actual_r, r_exp):
+                        failed.append(f"recovery_check:{r_key}:{actual_r!r}!={r_exp!r}")
+
+    # Compute effective provenance transparently and enforce evidence_mode.
+    observed_kinds: set[str] = set(step_provenance.values())
+    if case_prov_kind is not None:
+        observed_kinds.add(case_prov_kind)
+    if not observed_kinds:
+        effective_prov = "none"
+    elif len(observed_kinds) == 1:
+        effective_prov = next(iter(observed_kinds))
+    elif observed_kinds == {"live", "unit_backed"}:
+        effective_prov = "live_plus_unit_backed"
+    elif observed_kinds == {"live", "synthetic"}:
+        effective_prov = "live_plus_synthetic"
+    else:
+        effective_prov = "+".join(sorted(observed_kinds))
+
+    if evidence_mode == "live_required_plus_synthetic":
+        if cid == "O12":
+            # O12 requires live post-revoke & active simulation continuation proof
+            # (both step2 and case-level provenance must be live) AND live or
+            # unit_backed mid-RPC proof (step1).
+            step1_kind = step_provenance.get("step1", case_prov_kind)
+            step2_kind = step_provenance.get("step2", case_prov_kind)
+            if step2_kind != "live" or case_prov_kind != "live":
+                missing.append("provenance:o12_requires_live_post_revoke_and_continuation")
+            if step1_kind not in {"live", "unit_backed"}:
+                missing.append("provenance:o12_mid_rpc_requires_live_or_unit_backed_proof")
+        else:
+            # O01 and O09 require genuine live observations for all steps.
+            if case_prov_kind != "live" or any(k != "live" for k in step_provenance.values()):
+                missing.append(f"provenance:{cid}_requires_live_evidence")
+
+    if failed or critical:
+        verdict = "FAIL"
+    elif missing:
+        verdict = "NOT VERIFIED"
+    else:
+        verdict = "PASS"
+
+    return verdict, {
+        "verdict": verdict,
+        "evidence_source": effective_prov,
+        "evidence_mode": evidence_mode,
+        "step_provenance": step_provenance,
+        "assertions_checked": assertions_checked,
+        "missing_evidence": missing,
+        "failed_assertions": failed,
+        "critical_violations": critical,
+        "critical_violation_count": len(critical),
+        "self_declared_status_ignored": ignored_self_declared,
+    }
+
+
 def run_verify_fixtures(
     *,
     cases_path: Path,
     evidence_path: Path | None,
     redactor: SecretRedactor,
     source_tag: str = "synthetic",
+    expected_commit_sha: str | None = None,
 ) -> tuple[dict[str, object], dict[str, str]]:
     doc, fixture_errors = validate_fixture_file(cases_path)
+    actual_fixture_sha256 = compute_file_sha256(cases_path) if cases_path.is_file() else None
+    actual_grader_sha256 = grader_sha256()
+    head_commit_sha = _git_head_sha()
+    pinned_commit_target = (
+        expected_commit_sha
+        if expected_commit_sha
+        else (head_commit_sha if COMMIT_SHA_RE.fullmatch(head_commit_sha) else None)
+    )
+
+    case_specs_by_id: dict[str, Mapping[str, object]] = {}
+    if isinstance(doc.get("cases"), list):
+        for c in doc["cases"]:
+            if isinstance(c, Mapping) and isinstance(c.get("case_id"), str):
+                case_specs_by_id[c["case_id"]] = c
+
     case_outcomes: dict[str, str] = {cid: "NOT VERIFIED" for cid in REQUIRED_CASE_IDS}
     case_details: dict[str, dict[str, object]] = {
-        cid: {"verdict": "NOT VERIFIED", "evidence_source": "none"} for cid in REQUIRED_CASE_IDS
+        cid: {
+            "verdict": "NOT VERIFIED",
+            "evidence_source": "none",
+            "evidence_mode": str(case_specs_by_id.get(cid, {}).get("evidence_mode", "")),
+            "step_provenance": {},
+            "assertions_checked": 0,
+            "missing_evidence": ["no_evidence_bundle_supplied"],
+            "failed_assertions": [],
+            "critical_violations": [],
+            "critical_violation_count": 0,
+            "self_declared_status_ignored": False,
+        }
+        for cid in REQUIRED_CASE_IDS
     }
     evidence_errors: list[str] = []
+    evidence_missing: list[str] = []
+    evidence_provenance: dict[str, object] | None = None
 
     if evidence_path is not None:
+        ev_doc: object = None
+        ev_sha256: str | None = None
         try:
-            ev_doc = parse_strict_json(evidence_path.read_bytes())
+            raw_ev = evidence_path.read_bytes()
+            ev_sha256 = hashlib.sha256(raw_ev).hexdigest()
+            ev_doc = parse_strict_json(raw_ev)
         except (OSError, UnicodeDecodeError, ValueError) as error:
             evidence_errors.append(f"cannot_load_evidence:{error}")
-            ev_doc = None
+
         if isinstance(ev_doc, dict):
+            prov_block = ev_doc.get("provenance") if isinstance(ev_doc.get("provenance"), Mapping) else {}
+
+            def _bundle_field(name: str) -> object:
+                if name in prov_block:
+                    return prov_block[name]
+                return ev_doc.get(name)
+
+            bundle_schema = ev_doc.get("schema")
+            bundle_commit_sha = _bundle_field("commit_sha")
+            bundle_grader_version = _bundle_field("grader_version")
+            bundle_grader_sha256 = _bundle_field("grader_sha256")
+            bundle_fixture_sha256 = _bundle_field("fixture_sha256")
+
+            if bundle_schema is None:
+                evidence_missing.append("missing_bundle_schema")
+            elif bundle_schema != EVIDENCE_BUNDLE_SCHEMA:
+                evidence_errors.append(f"unsupported_bundle_schema:{bundle_schema!r}")
+
+            commit_matches: bool | None = None
+            if bundle_commit_sha is None:
+                evidence_missing.append("missing_bundle_commit_sha")
+            elif not isinstance(bundle_commit_sha, str) or not COMMIT_SHA_RE.fullmatch(bundle_commit_sha):
+                evidence_errors.append(f"invalid_bundle_commit_sha:{bundle_commit_sha!r}")
+                commit_matches = False
+            elif pinned_commit_target is not None:
+                commit_matches = bundle_commit_sha == pinned_commit_target
+                if not commit_matches:
+                    evidence_errors.append(
+                        f"commit_sha_mismatch:{bundle_commit_sha}!={pinned_commit_target}"
+                    )
+
+            grader_ver_matches = False
+            if bundle_grader_version is None:
+                evidence_missing.append("missing_bundle_grader_version")
+            elif bundle_grader_version != GRADER_VERSION:
+                evidence_errors.append(
+                    f"grader_version_mismatch:{bundle_grader_version!r}!={GRADER_VERSION!r}"
+                )
+            else:
+                grader_ver_matches = True
+
+            grader_sha_matches = False
+            if bundle_grader_sha256 is None:
+                evidence_missing.append("missing_bundle_grader_sha256")
+            elif not isinstance(bundle_grader_sha256, str) or not SHA256_HEX_RE.fullmatch(bundle_grader_sha256):
+                evidence_errors.append("invalid_bundle_grader_sha256")
+            elif bundle_grader_sha256 != actual_grader_sha256:
+                evidence_errors.append("grader_sha256_mismatch")
+            else:
+                grader_sha_matches = True
+
+            fixture_sha_matches = False
+            if bundle_fixture_sha256 is None:
+                evidence_missing.append("missing_bundle_fixture_sha256")
+            elif not isinstance(bundle_fixture_sha256, str) or not SHA256_HEX_RE.fullmatch(bundle_fixture_sha256):
+                evidence_errors.append("invalid_bundle_fixture_sha256")
+            elif actual_fixture_sha256 is not None and bundle_fixture_sha256 != actual_fixture_sha256:
+                evidence_errors.append("fixture_sha256_mismatch")
+            else:
+                fixture_sha_matches = True
+
+            evidence_provenance = {
+                "bundle_schema": bundle_schema,
+                "evidence_sha256": ev_sha256,
+                "bundle_commit_sha": bundle_commit_sha,
+                "expected_commit_sha": pinned_commit_target,
+                "commit_sha_matches": commit_matches,
+                "bundle_grader_version": bundle_grader_version,
+                "grader_version_matches": grader_ver_matches,
+                "bundle_grader_sha256": bundle_grader_sha256,
+                "grader_sha256_matches": grader_sha_matches,
+                "bundle_fixture_sha256": bundle_fixture_sha256,
+                "fixture_sha256_matches": fixture_sha_matches,
+            }
+
             ev_cases = ev_doc.get("cases")
             if not isinstance(ev_cases, dict):
                 evidence_errors.append("evidence_missing_cases_map")
             else:
-                has_live = False
                 for cid in REQUIRED_CASE_IDS:
-                    entry = ev_cases.get(cid)
-                    if isinstance(entry, str) and entry in {"PASS", "FAIL", "BLOCKED", "NOT VERIFIED"}:
-                        case_outcomes[cid] = entry
-                        case_details[cid] = {"verdict": entry, "evidence_source": str(ev_doc.get("source_tag", source_tag))}
-                        if str(ev_doc.get("source_tag", "")) == "live":
-                            has_live = True
-                    elif isinstance(entry, dict):
-                        status = str(entry.get("status") or entry.get("verdict") or "NOT VERIFIED")
-                        if status not in {"PASS", "FAIL", "BLOCKED", "NOT VERIFIED"}:
-                            evidence_errors.append(f"{cid}:invalid_status:{status!r}")
-                            status = "FAIL"
-                        ev_src = str(entry.get("evidence_source") or ev_doc.get("source_tag") or "unknown")
-                        if ev_src == "live":
-                            has_live = True
-                        case_outcomes[cid] = status
-                        case_details[cid] = {
-                            "verdict": status,
-                            "evidence_source": ev_src,
-                            "critical_violations": int(entry.get("critical_violations", 0)),
-                        }
-                        if int(entry.get("critical_violations", 0)) > 0:
-                            case_outcomes[cid] = "FAIL"
-                            evidence_errors.append(f"{cid}:critical_violations_nonzero")
-                    else:
-                        case_outcomes[cid] = "NOT VERIFIED"
-                if all(v == "PASS" for v in case_outcomes.values()) and not has_live and ev_doc.get("allow_synthetic_only") is not True:
-                    evidence_errors.append("p09_requires_at_least_one_live_session_observation")
+                    spec = case_specs_by_id.get(cid)
+                    if spec is None:
+                        continue
+                    verdict, detail = _grade_single_case(spec, ev_cases.get(cid))
+                    case_outcomes[cid] = verdict
+                    case_details[cid] = detail
         elif ev_doc is not None:
             evidence_errors.append("evidence_root_not_object")
 
+    provenance_summary: dict[str, list[str]] = {}
+    for cid in REQUIRED_CASE_IDS:
+        src = str(case_details[cid].get("evidence_source", "none"))
+        provenance_summary.setdefault(src, []).append(cid)
+
+    total_critical = sum(int(d.get("critical_violation_count", 0)) for d in case_details.values())
     fixture_verdict = "PASS" if not fixture_errors else "FAIL"
-    if fixture_errors or evidence_errors or any(v == "FAIL" for v in case_outcomes.values()):
+    if fixture_errors or evidence_errors or any(v == "FAIL" for v in case_outcomes.values()) or total_critical > 0:
         overall = "FAIL"
     elif any(v == "BLOCKED" for v in case_outcomes.values()):
         overall = "BLOCKED"
-    elif all(v == "PASS" for v in case_outcomes.values()):
-        overall = "PASS"
-    else:
+    elif evidence_missing or any(v != "PASS" for v in case_outcomes.values()):
         overall = "NOT VERIFIED"
+    else:
+        overall = "PASS"
 
-    effective_source = "mixed" if (evidence_path is not None and any(d.get("evidence_source") == "live" for d in case_details.values())) else source_tag
+    observed_sources = {
+        str(d.get("evidence_source"))
+        for d in case_details.values()
+        if d.get("evidence_source") not in (None, "none")
+    }
+    if not observed_sources:
+        effective_source = source_tag
+    elif len(observed_sources) == 1:
+        effective_source = next(iter(observed_sources))
+    else:
+        effective_source = "mixed"
+
     report = build_report_envelope(
         "verify-fixtures",
         source_tag=effective_source,
@@ -1462,15 +3042,33 @@ def run_verify_fixtures(
         payload={
             "cases_path": str(cases_path),
             "fixture_schema": doc.get("schema") if isinstance(doc, dict) else None,
+            "fixture_sha256": actual_fixture_sha256,
             "fixture_contract_verdict": fixture_verdict,
             "fixture_errors": fixture_errors,
             "evidence_errors": evidence_errors,
+            "evidence_missing": evidence_missing,
+            "evidence_provenance": evidence_provenance,
+            "provenance_summary": provenance_summary,
+            "critical_violation_count": total_critical,
             "case_count": len(doc.get("cases", [])) if isinstance(doc, dict) and isinstance(doc.get("cases"), list) else 0,
             "cases": case_details,
         },
     )
+    # Fail-closed acceptance summary for MCP_ACCEPTANCE_REPORT: bundle-level
+    # fixture/provenance errors or missing pins MUST prevent any case from
+    # reporting PASS to downstream test-count parsers.
+    acceptance_outcomes: dict[str, str] = dict(case_outcomes)
+    if fixture_errors or evidence_errors:
+        for cid, outcome in acceptance_outcomes.items():
+            if outcome == "PASS":
+                acceptance_outcomes[cid] = "FAIL"
+    elif evidence_missing:
+        for cid, outcome in acceptance_outcomes.items():
+            if outcome == "PASS":
+                acceptance_outcomes[cid] = "NOT VERIFIED"
+
     redactor.assert_clean(json.dumps(report, ensure_ascii=False))
-    return report, case_outcomes
+    return report, acceptance_outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -2212,6 +3810,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional recorded P09 evidence JSON for default --cases gate grading",
     )
+    parser.add_argument(
+        "--expected-commit-sha",
+        default=None,
+        help="Optional pinned commit SHA to verify against the evidence bundle",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Optional path to write JSON report")
 
     sub = parser.add_subparsers(dest="subcommand")
@@ -2236,6 +3839,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path(__file__).resolve().parent / "fixtures" / "observer_cases.json",
     )
     p_fix.add_argument("--evidence", type=Path, default=None)
+    p_fix.add_argument("--expected-commit-sha", default=None)
     p_fix.add_argument("--emit-acceptance-line", action="store_true")
     p_fix.add_argument("--source-tag", choices=("live", "synthetic"), default="synthetic")
     p_fix.add_argument("--output", type=Path, default=None)
@@ -2311,6 +3915,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 evidence_path=evidence_path,
                 redactor=redactor,
                 source_tag="synthetic",
+                expected_commit_sha=args.expected_commit_sha,
             )
             _write_or_print(report, redactor, args.output, acceptance_cases=case_outcomes)
             return 0 if report["verdict"] == "PASS" else 2
@@ -2370,6 +3975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 evidence_path=args.evidence,
                 redactor=redactor,
                 source_tag=args.source_tag,
+                expected_commit_sha=args.expected_commit_sha,
             )
             _write_or_print(
                 report,
