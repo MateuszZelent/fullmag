@@ -1049,21 +1049,26 @@ class JustShellBoundaryMcpTests(unittest.TestCase):
                 "--token-out-file '/tmp/tok' --preview-id 'prev-1' --ttl-seconds '900' --permissions 'session.read'"
             )
 
+        import docker_dev
+
+        parser = docker_dev._parser()
         res_b64 = self._dispatch(recipe_b64)
         self.assertEqual(res_b64.returncode, 0, res_b64.stderr)
         argv_b64 = json.loads(res_b64.stdout)
-        self.assertIn("--session-id-b64", argv_b64)
-        self.assertEqual(grants.decode_opaque_b64url(argv_b64[argv_b64.index("--session-id-b64") + 1], "session_id"), session_id)
+        self.assertTrue(any(tok.startswith("--session-id-b64=") for tok in argv_b64))
+        parsed_b64 = parser.parse_args(argv_b64)
+        self.assertEqual(grants.decode_opaque_b64url(parsed_b64.session_id_b64, "session_id"), session_id)
         self.assertEqual(
-            grants.decode_opaque_b64url(argv_b64[argv_b64.index("--expected-session-epoch-b64") + 1], "expected_session_epoch"),
+            grants.decode_opaque_b64url(parsed_b64.expected_session_epoch_b64, "expected_session_epoch"),
             session_epoch,
         )
 
         res_plain = self._dispatch(recipe_plain)
         self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
         argv_plain = json.loads(res_plain.stdout)
-        self.assertEqual(argv_plain[argv_plain.index("--session-id") + 1], session_id)
-        self.assertEqual(argv_plain[argv_plain.index("--expected-session-epoch") + 1], session_epoch)
+        parsed_plain = parser.parse_args(argv_plain)
+        self.assertEqual(parsed_plain.session_id, session_id)
+        self.assertEqual(parsed_plain.expected_session_epoch, session_epoch)
 
         # Backticks must also be rejected in plain-mode shell dispatch.
         recipe_backtick = (
@@ -1072,6 +1077,175 @@ class JustShellBoundaryMcpTests(unittest.TestCase):
         )
         res_bt = self._dispatch(recipe_backtick)
         self.assertEqual(res_bt.returncode, 2, res_bt.stderr)
+
+    def test_r20_just_shell_and_docker_dev_accept_leading_dash_preview_id_and_opaque_flags(self):
+        import docker_dev
+
+        parser = docker_dev._parser()
+        just_bin = shutil.which("just")
+
+        # 1. End-to-end just --dry-run -> just_storage_shell.sh -> docker_dev._parser().parse_args()
+        shell_cases = (
+            (
+                "issue-leading-dash-preview-plain",
+                [
+                    "mcp-grant-issue", "/selected/wt", "-sess-dash", "-ops-agent",
+                    "-inst-1", "-sess-dash@1735689600000", "-inst-1:7",
+                    "/tmp/tok", "-P9_demo", "900", "session.read,solver.read",
+                ],
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-issue '
+                "--source-root '/selected/wt' --session-id '-sess-dash' --principal-id '-ops-agent' "
+                "--expected-api-instance-id '-inst-1' --expected-session-epoch '-sess-dash@1735689600000' "
+                "--expected-request-scope-epoch '-inst-1:7' --token-out-file '/tmp/tok' "
+                "--preview-id '-P9_demo' --ttl-seconds '900' --permissions 'session.read,solver.read'",
+                {
+                    "action": "mcp-grant-issue",
+                    "session_id": "-sess-dash",
+                    "principal_id": "-ops-agent",
+                    "expected_api_instance_id": "-inst-1",
+                    "expected_session_epoch": "-sess-dash@1735689600000",
+                    "expected_request_scope_epoch": "-inst-1:7",
+                    "preview_id": "-P9_demo",
+                    "ttl_seconds": 900,
+                    "permissions": "session.read,solver.read",
+                },
+            ),
+            (
+                "issue-leading-dash-b64-and-flag-colliding-preview",
+                [
+                    "mcp-grant-issue", "/selected/wt", "-b64_sess_1", "-codex",
+                    "-inst-2", "-b64_epoch_1", "-b64_rscope_1",
+                    "/tmp/tok", "--ttl-seconds", "600", "session.read", "b64",
+                ],
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-issue '
+                "--source-root '/selected/wt' --session-id-b64 '-b64_sess_1' --principal-id '-codex' "
+                "--expected-api-instance-id '-inst-2' --expected-session-epoch-b64 '-b64_epoch_1' "
+                "--expected-request-scope-epoch-b64 '-b64_rscope_1' --token-out-file '/tmp/tok' "
+                "--preview-id '--ttl-seconds' --ttl-seconds '600' --permissions 'session.read'",
+                {
+                    "action": "mcp-grant-issue",
+                    "session_id_b64": "-b64_sess_1",
+                    "principal_id": "-codex",
+                    "expected_api_instance_id": "-inst-2",
+                    "expected_session_epoch_b64": "-b64_epoch_1",
+                    "expected_request_scope_epoch_b64": "-b64_rscope_1",
+                    "preview_id": "--ttl-seconds",
+                    "ttl_seconds": 600,
+                    "permissions": "session.read",
+                },
+            ),
+            (
+                "preview-leading-dash-b64",
+                ["mcp-grant-preview", "/selected/wt", "-Y7HhkYHwtxjrJC9MoGTuQ", "-codex", "300", "session.read", "b64"],
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-preview '
+                "--source-root '/selected/wt' --session-id-b64 '-Y7HhkYHwtxjrJC9MoGTuQ' "
+                "--principal-id '-codex' --ttl-seconds '300' --permissions 'session.read'",
+                {
+                    "action": "mcp-grant-preview",
+                    "session_id_b64": "-Y7HhkYHwtxjrJC9MoGTuQ",
+                    "principal_id": "-codex",
+                    "ttl_seconds": 300,
+                    "permissions": "session.read",
+                },
+            ),
+            (
+                "revoke-leading-dash-grant-id",
+                ["mcp-grant-revoke", "/selected/wt", "-Y7HhkYHwtxjrJC9MoGTuQ", "false"],
+                'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" mcp-grant-revoke '
+                "--source-root '/selected/wt' --grant-id '-Y7HhkYHwtxjrJC9MoGTuQ'",
+                {
+                    "action": "mcp-grant-revoke",
+                    "grant_id": "-Y7HhkYHwtxjrJC9MoGTuQ",
+                    "all": False,
+                },
+            ),
+        )
+
+        for label, just_args, fallback_recipe, expected in shell_cases:
+            with self.subTest(shell_case=label):
+                if just_bin is not None:
+                    dry = subprocess.run(
+                        [just_bin, "--justfile", str(REPO_ROOT / "justfile"), "--dry-run", *just_args],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(dry.returncode, 0, dry.stderr)
+                    recipe_line = dry.stderr.strip()
+                else:
+                    recipe_line = fallback_recipe
+                res = self._dispatch(recipe_line)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                dispatched_argv = json.loads(res.stdout)
+                parsed = parser.parse_args(dispatched_argv)
+                for attr, expected_val in expected.items():
+                    self.assertEqual(getattr(parsed, attr), expected_val)
+
+        # 2. Direct two-token CLI invocation of docker_dev parser must accept leading-`-` opaque values.
+        direct_issue = parser.parse_args([
+            "--repo-root", "/registered/checkout", "mcp-grant-issue",
+            "--source-root", "/selected/wt",
+            "--session-id", "-sess-direct",
+            "--principal-id", "-codex",
+            "--expected-api-instance-id", "-inst-direct",
+            "--expected-session-epoch", "-ep-direct",
+            "--expected-request-scope-epoch", "-rscope-direct",
+            "--token-out-file", "/tmp/tok",
+            "--preview-id", "-P9_demo",
+            "--ttl-seconds", "900",
+            "--permissions", "session.read",
+        ])
+        self.assertEqual(direct_issue.preview_id, "-P9_demo")
+        self.assertEqual(direct_issue.session_id, "-sess-direct")
+        self.assertEqual(direct_issue.principal_id, "-codex")
+        self.assertEqual(direct_issue.expected_api_instance_id, "-inst-direct")
+        self.assertEqual(direct_issue.expected_session_epoch, "-ep-direct")
+        self.assertEqual(direct_issue.expected_request_scope_epoch, "-rscope-direct")
+
+        direct_preview = parser.parse_args([
+            "--repo-root", "/registered/checkout", "mcp-grant-preview",
+            "--source-root", "/selected/wt",
+            "--session-id-b64", "-Y7HhkYHwtxjrJC9MoGTuQ",
+            "--principal-id", "-ops",
+        ])
+        self.assertEqual(direct_preview.session_id_b64, "-Y7HhkYHwtxjrJC9MoGTuQ")
+        self.assertEqual(direct_preview.principal_id, "-ops")
+
+        direct_revoke = parser.parse_args([
+            "--repo-root", "/registered/checkout", "mcp-grant-revoke",
+            "--source-root", "/selected/wt",
+            "--grant-id", "-grant_b64url",
+        ])
+        self.assertEqual(direct_revoke.grant_id, "-grant_b64url")
+
+        # 3. Direct two-token CLI must still fail closed (exit 2) when a flag is missing its value
+        #    and followed immediately by another known option of that subcommand.
+        invalid_direct_cases = (
+            [
+                "--repo-root", "/registered/checkout", "mcp-grant-issue",
+                "--source-root", "/selected/wt",
+                "--session-id", "s1", "--principal-id", "codex",
+                "--expected-api-instance-id", "inst-1",
+                "--expected-session-epoch", "s1@1",
+                "--expected-request-scope-epoch", "inst-1:1",
+                "--token-out-file", "/tmp/tok",
+                "--preview-id", "--ttl-seconds", "60",
+            ],
+            [
+                "--repo-root", "/registered/checkout", "mcp-grant-preview",
+                "--source-root", "/selected/wt",
+                "--session-id", "--principal-id", "codex",
+            ],
+            [
+                "--repo-root", "/registered/checkout", "mcp-grant-revoke",
+                "--source-root", "/selected/wt",
+                "--grant-id", "--all",
+            ],
+        )
+        for bad_argv in invalid_direct_cases:
+            with self.subTest(bad_argv=bad_argv):
+                buf = io.StringIO()
+                with mock.patch("sys.stderr", buf), self.assertRaises(SystemExit) as ctx:
+                    parser.parse_args(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
 
 
 class AuditRemediationGrantFlowTests(unittest.TestCase):

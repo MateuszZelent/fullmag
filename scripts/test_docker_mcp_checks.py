@@ -229,6 +229,26 @@ class SelectionAndOwnershipTests(unittest.TestCase):
             mcp_checks.select_case("P06").commands[0].required_tests,
         )
         self.assertIn(
+            "fem_and_modal_stopping_metrics_project_cleanly",
+            mcp_checks.select_case("P06").commands[1].required_tests,
+        )
+        self.assertIn(
+            "unrepresented_non_catalog_metric_preserves_stage_as_partial",
+            mcp_checks.select_case("P06").commands[1].required_tests,
+        )
+        self.assertIn(
+            "contradictory_or_corrupt_stage_metrics_fail_closed",
+            mcp_checks.select_case("P06").commands[1].required_tests,
+        )
+        self.assertIn(
+            "exclusive_compiled_lock_blocks_compute_admission_and_release_restores_it",
+            mcp_checks.select_case("P03").commands[-1].required_tests,
+        )
+        self.assertIn(
+            "test_label_only_pass_bundle_returns_not_verified_and_nonzero_exit",
+            mcp_checks.select_case("P09").commands[0].required_tests,
+        )
+        self.assertIn(
             "revoke_during_read",
             mcp_checks.select_case("P08").commands[0].required_tests,
         )
@@ -980,6 +1000,8 @@ class AuditRemediationProbeAndManifestTests(unittest.TestCase):
             "crates/fullmag-api/src/router_v2/middleware/auth.rs",
             "crates/fullmag-api/src/server_mode.rs",
             "crates/fullmag-application/src/lib.rs",
+            "crates/fullmag-runner/src/types.rs",
+            "crates/fullmag-runner/src/fem/relax/lagrange.rs",
             "compose.dev.yaml",
             "scripts/docker_mcp_grants.py",
         ):
@@ -1192,6 +1214,360 @@ class AuditRemediationProbeAndManifestTests(unittest.TestCase):
                 registry_record=active_record,
                 expected_service="frontend",
             )
+
+    def test_r21_compiled_check_holds_exclusive_compute_lock_and_verifies_quiescence_in_lock(self):
+        import fcntl
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import stat
+        import threading
+        import time
+
+        self.assertEqual(
+            mcp_checks.COMPILED_VERIFICATION_LOCK_PATH,
+            "/tmp/fullmag-dev-locks/compiled-verification.lock",
+        )
+        self.assertEqual(
+            mcp_checks.COMPILED_VERIFICATION_LOCK_ENV,
+            "FULLMAG_COMPILED_VERIFICATION_LOCK_PATH",
+        )
+
+        queue_state = {
+            "items": [],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                if self.path == "/healthz":
+                    self.wfile.write(json.dumps({"status": "ok", "service": "fullmag-api"}).encode())
+                elif self.path == "/v2/platform/health":
+                    self.wfile.write(json.dumps({"status": "ok", "active_session": False}).encode())
+                elif self.path == "/v2/platform/compute/queue":
+                    self.wfile.write(json.dumps({
+                        "schema_version": "compute_queue.v1",
+                        "revision": "rev-r21",
+                        "items": queue_state["items"],
+                    }).encode())
+                else:
+                    self.wfile.write(b"{}")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="fmmcp-r21-") as tmpdir:
+                root = Path(tmpdir)
+                build_root = root / "build"
+                build_root.mkdir()
+                source_root = root / "source"
+                (source_root / "scripts").mkdir(parents=True)
+                ledger_dir = root / "ledger"
+                ledger_dir.mkdir()
+                (ledger_dir / "HOST_RESOURCE_LEDGER.json").write_text('{"reservations": []}', encoding="utf-8")
+                runs_dir = root / "runs"
+                lock_path = root / "locks" / "compiled-verification.lock"
+
+                script = (
+                    mcp_checks._COMPILED_CHECK_SCRIPT
+                    .replace("pathlib.Path('/build')", f"pathlib.Path({str(build_root)!r})")
+                    .replace("'/opt/fullmag/source/scripts'", repr(str(source_root / "scripts")))
+                    .replace("'/opt/fullmag/source'", repr(str(source_root)))
+                    .replace("http://127.0.0.1:8081", f"http://127.0.0.1:{server.server_port}")
+                )
+
+                def base_env(**extra: str) -> dict[str, str]:
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("FULLMAG_")}
+                    env.update(
+                        FULLMAG_COMPILED_VERIFICATION_LOCK_PATH=str(lock_path),
+                        FULLMAG_HOST_LEDGER_ROOT=str(ledger_dir),
+                        FULLMAG_RUNS_ROOT=str(runs_dir),
+                    )
+                    env.update(extra)
+                    return env
+
+                # Case A: Compiled check holds LOCK_EX during execution, blocks Compute LOCK_SH,
+                # and leaves the lock file intact (never unlinked) after releasing on exit.
+                ready_file = root / "ready.flag"
+                release_file = root / "release.flag"
+                hold_cmd = (
+                    "import pathlib, time\n"
+                    f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+                    "deadline = time.monotonic() + 10\n"
+                    f"while not pathlib.Path({str(release_file)!r}).exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", script, "compiled", "generic", sys.executable, "-B", "-c", hold_cmd],
+                    env=base_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 10
+                    while not ready_file.exists() and time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=5)
+                            self.fail(f"compiled check exited early rc={proc.returncode} out={out!r} err={err!r}")
+                        time.sleep(0.02)
+                    self.assertTrue(ready_file.exists(), "compiled check did not reach child command")
+                    self.assertTrue(lock_path.exists())
+                    parent_st = lock_path.parent.lstat()
+                    file_st = lock_path.lstat()
+                    self.assertEqual(stat.S_IMODE(parent_st.st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(file_st.st_mode), 0o600)
+                    self.assertEqual(file_st.st_nlink, 1)
+                    inode_before = file_st.st_ino
+
+                    # Simulate Compute admission acquiring LOCK_SH | LOCK_NB -> MUST block!
+                    probe_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe_fd)
+                finally:
+                    release_file.write_text("go")
+                    out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, f"stderr={err!r}")
+
+                # Lock file must remain present with same inode and now accept LOCK_SH.
+                self.assertTrue(lock_path.exists())
+                self.assertEqual(lock_path.lstat().st_ino, inode_before)
+                probe_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+                    # Case B: While Compute holds LOCK_SH, compiled check fails closed with exit 75
+                    # and NEVER runs the command.
+                    sentinel = root / "should-not-run-b.flag"
+                    res_busy = subprocess.run(
+                        [
+                            sys.executable, "-B", "-c", script, "compiled", "generic",
+                            sys.executable, "-B", "-c",
+                            f"import pathlib; pathlib.Path({str(sentinel)!r}).write_text('ran')",
+                        ],
+                        env=base_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(res_busy.returncode, 75, res_busy.stderr)
+                    self.assertIn("compiled verification exclusion lock is busy", res_busy.stderr)
+                    self.assertFalse(sentinel.exists())
+
+                    # Case D: While LOCK_SH is held AND active queue work exists, acceptance (P09)
+                    # and interpreted (P00) checks do NOT acquire compiled-verification.lock and SUCCEED.
+                    queue_state["items"] = [{
+                        "item_id": "item-live-1",
+                        "project_id": "p1",
+                        "run_id": "r1",
+                        "accepted_at": "2027-01-02T00:00:00Z",
+                        "scheduling_priority": 0,
+                        "state": "running",
+                    }]
+                    for non_compiled_kind in ("acceptance", "interpreted"):
+                        with self.subTest(non_compiled_kind=non_compiled_kind):
+                            res_obs = subprocess.run(
+                                [
+                                    sys.executable, "-B", "-c", script, non_compiled_kind, "generic",
+                                    sys.executable, "-B", "-c", "print('observed-ok')",
+                                ],
+                                env=base_env(),
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                            self.assertEqual(res_obs.returncode, 0, res_obs.stderr)
+                            self.assertIn("observed-ok", res_obs.stdout)
+                finally:
+                    os.close(probe_fd)
+
+                # Case C: After Compute releases LOCK_SH with durable queue item published,
+                # compiled check acquires LOCK_EX, detects active Solve UNDER LOCK_EX, exits 75,
+                # and NEVER runs the command.
+                sentinel_c = root / "should-not-run-c.flag"
+                res_in_lock = subprocess.run(
+                    [
+                        sys.executable, "-B", "-c", script, "compiled", "generic",
+                        sys.executable, "-B", "-c",
+                        f"import pathlib; pathlib.Path({str(sentinel_c)!r}).write_text('ran')",
+                    ],
+                    env=base_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res_in_lock.returncode, 75, res_in_lock.stderr)
+                self.assertIn("active_solve_detected_under_exclusion_lock", res_in_lock.stderr)
+                self.assertFalse(sentinel_c.exists())
+
+                # Reset queue to quiescent for Case E & Case F.
+                queue_state["items"] = []
+
+                # Case E: Symlinked lock path fails closed before running command.
+                symlink_lock = root / "locks" / "symlink.lock"
+                symlink_lock.symlink_to(lock_path)
+                sentinel_e = root / "should-not-run-e.flag"
+                res_sym = subprocess.run(
+                    [
+                        sys.executable, "-B", "-c", script, "compiled", "generic",
+                        sys.executable, "-B", "-c",
+                        f"import pathlib; pathlib.Path({str(sentinel_e)!r}).write_text('ran')",
+                    ],
+                    env=base_env(FULLMAG_COMPILED_VERIFICATION_LOCK_PATH=str(symlink_lock)),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(res_sym.returncode, 0)
+                self.assertFalse(sentinel_e.exists())
+
+                # Case F: cargo-test isolates child FULLMAG_COMPILED_VERIFICATION_LOCK_PATH into
+                # a 0700 scratch dir under qa/tmp while wrapper still holds LOCK_EX on real lock_path.
+                child_env_out = root / "child-lock-path.txt"
+                child_ready = root / "cargo-ready.flag"
+                child_release = root / "cargo-release.flag"
+                cargo_probe_cmd = (
+                    "import os, pathlib, time\n"
+                    f"pathlib.Path({str(child_env_out)!r}).write_text(os.environ.get('FULLMAG_COMPILED_VERIFICATION_LOCK_PATH', ''))\n"
+                    f"pathlib.Path({str(child_ready)!r}).write_text('ready')\n"
+                    "deadline = time.monotonic() + 10\n"
+                    f"while not pathlib.Path({str(child_release)!r}).exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                )
+                proc_cargo = subprocess.Popen(
+                    [
+                        sys.executable, "-B", "-c", script, "compiled", "cargo-test",
+                        sys.executable, "-B", "-c", cargo_probe_cmd,
+                    ],
+                    env=base_env(
+                        CARGO_HOME="/build/cargo",
+                        FULLMAG_TOOLCHAIN_IMAGE_ID="sha256:" + ("c" * 64),
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 10
+                    while not child_ready.exists() and time.monotonic() < deadline:
+                        if proc_cargo.poll() is not None:
+                            out, err = proc_cargo.communicate(timeout=5)
+                            self.fail(f"cargo-test case exited early rc={proc_cargo.returncode} err={err!r}")
+                        time.sleep(0.02)
+                    self.assertTrue(child_ready.exists())
+                    child_lock = Path(child_env_out.read_text(encoding="utf-8"))
+                    self.assertNotEqual(child_lock, lock_path)
+                    self.assertEqual(stat.S_IMODE(child_lock.parent.lstat().st_mode), 0o700)
+                    # Real container lock is STILL held LOCK_EX while cargo-test child executes!
+                    probe_fd2 = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe_fd2, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe_fd2)
+                finally:
+                    child_release.write_text("go")
+                    _, err_cargo = proc_cargo.communicate(timeout=10)
+                self.assertEqual(proc_cargo.returncode, 0, err_cargo)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_r21_run_mcp_check_maps_exclusion_lock_and_in_lock_solve_to_blocked(self):
+        identity = _sample_identity(source_root=str(REPO_ROOT))
+        backend_doc = _sample_backend_document(identity, running=True, health="healthy")
+        registry_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": str(REPO_ROOT),
+            "state": "active",
+            "owner": "antigravity",
+        }
+        quiescent_probe = {
+            "phase": "api-live",
+            "api_health": "ok",
+            "active_solve": False,
+            "active_run_status": None,
+            "active_queue_items": 0,
+            "solver_processes": [],
+            "active_reservations": 0,
+            "active_local_leases": 0,
+            "probe_error": None,
+        }
+
+        for stderr_bytes, expected_reason_suffix in (
+            (
+                b"compiled verification exclusion lock is busy (active Compute admission); no MCP checks were run.\n",
+                ":compiled_verification_lock_busy",
+            ),
+            (
+                b"active_solve_detected_under_exclusion_lock: active_queue_items=1\n",
+                ":active_solve_detected_under_exclusion_lock",
+            ),
+        ):
+            with self.subTest(expected_reason_suffix=expected_reason_suffix):
+                writes: dict[str, dict] = {}
+                seen_exec_cmds: list[tuple[str, ...]] = []
+                control = mock.MagicMock(
+                    project=identity["project_name"],
+                    volume="fullmag-build-control-test",
+                    namespace="",
+                    identity=identity,
+                )
+                operation = {"root": "verification/attempts/" + "f" * 32, "receipt": {}}
+                control.operation.return_value.__enter__.return_value = operation
+                control.write.side_effect = lambda rel, doc: writes.__setitem__(rel, json.loads(json.dumps(doc)))
+                control.write_bytes.side_effect = lambda rel, data: None
+
+                def fake_docker_capture(*cmd, **kwargs):
+                    if cmd[:2] == ("ps", "--all"):
+                        return subprocess.CompletedProcess(cmd, 0, (backend_doc["Id"] + "\n").encode("utf-8"), b"")
+                    if cmd[0] == "exec" and "qa" in cmd:
+                        seen_exec_cmds.append(cmd)
+                        return _completed_guest(75, b"", stderr_bytes, cmd)
+                    if cmd[0] == "exec":
+                        return subprocess.CompletedProcess(
+                            cmd, 0, json.dumps(quiescent_probe).encode("utf-8"), b""
+                        )
+                    raise AssertionError(f"unexpected docker_capture: {cmd}")
+
+                args = SimpleNamespace(
+                    source_root=REPO_ROOT,
+                    case="P01",
+                    expected_project=identity["project_name"],
+                    lifecycle_mode="auto",
+                )
+                with mock.patch.object(mcp_checks.storage, "resolve_layout", return_value={"storage_root": "/mnt/wsl/storage", "worktree_id": identity["worktree_id"]}), \
+                        mock.patch.object(mcp_checks, "compose_project_identity", return_value=identity), \
+                        mock.patch.object(mcp_checks, "_read_worktree_registry_record", return_value=registry_record), \
+                        mock.patch.object(mcp_checks, "toolchain_configuration", return_value={"services": {"fem-gpu-toolchain": {"build": {"args": {"FULLMAG_CUDA_BASE_IMAGE": "nvidia/cuda@sha256:" + "f" * 64}}}}}), \
+                        mock.patch.object(mcp_checks, "BuildControl", return_value=control), \
+                        mock.patch.object(mcp_checks, "docker_capture", side_effect=fake_docker_capture), \
+                        mock.patch.object(mcp_checks.codegen, "_inspect", return_value=backend_doc), \
+                        mock.patch.object(mcp_checks, "admit_backend_mounts"), \
+                        mock.patch.object(mcp_checks, "admit_cargo_home", return_value="/opt/fullmag/shared-cargo"), \
+                        mock.patch.object(mcp_checks, "_source_commit", return_value="f" * 40), \
+                        mock.patch.object(mcp_checks, "_source_input_hashes", return_value={"scripts/docker_mcp_checks.py": "1" * 64}), \
+                        mock.patch.object(mcp_checks, "require_host"), \
+                        mock.patch.object(mcp_checks, "mirror_console"):
+                    code = mcp_checks.run_mcp_check_unmanaged(args)
+
+                self.assertEqual(code, 75)
+                self.assertEqual(len(seen_exec_cmds), 1)
+                self.assertIn("compiled", seen_exec_cmds[0])
+                report = writes[operation["root"] + "/mcp-report.json"]
+                self.assertEqual(report["outcome"], "BLOCKED")
+                self.assertTrue(report["reason"].endswith(expected_reason_suffix), report["reason"])
+                self.assertEqual(
+                    report["preflight"]["compute_exclusion_lock"]["lock_path"],
+                    "/tmp/fullmag-dev-locks/compiled-verification.lock",
+                )
 
 
 class JustStorageShellMcpBoundaryTests(unittest.TestCase):

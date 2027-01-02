@@ -2578,8 +2578,95 @@ def recreate(args: argparse.Namespace) -> None:
     start(repo, args.assembly_receipt, args.port, **start_kwargs)
 
 
+_MCP_GRANT_OPAQUE_OPTIONS: dict[str, frozenset[str]] = {
+    "mcp-grant-preview": frozenset({
+        "--session-id",
+        "--session-id-b64",
+        "--principal-id",
+        "--permissions",
+    }),
+    "mcp-grant-issue": frozenset({
+        "--session-id",
+        "--session-id-b64",
+        "--principal-id",
+        "--expected-api-instance-id",
+        "--expected-session-epoch",
+        "--expected-session-epoch-b64",
+        "--expected-request-scope-epoch",
+        "--expected-request-scope-epoch-b64",
+        "--preview-id",
+        "--permissions",
+    }),
+    "mcp-grant-revoke": frozenset({
+        "--grant-id",
+    }),
+}
+
+
+def _normalize_mcp_grant_argv(
+    argv: Sequence[str],
+    *,
+    subparsers: Mapping[str, argparse.ArgumentParser],
+) -> list[str]:
+    """Bind leading-`-` opaque/base64url values to their preceding MCP grant flag.
+
+    Direct CLI callers may pass `--preview-id -P9_demo` as two tokens; standard
+    argparse mistakes `-P9_demo` for an option flag and exits 2. Values that
+    match a known option flag of the selected subcommand are intentionally left
+    unmerged so missing option arguments still fail closed with exit 2.
+    """
+    raw = list(argv)
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok == "--repo-root":
+            idx += 2
+        elif tok.startswith("--repo-root="):
+            idx += 1
+        elif tok in {"-h", "--help"}:
+            return raw
+        else:
+            break
+    if idx >= len(raw):
+        return raw
+    action = raw[idx]
+    opaque_opts = _MCP_GRANT_OPAQUE_OPTIONS.get(action)
+    subparser = subparsers.get(action)
+    if opaque_opts is None or subparser is None:
+        return raw
+    known_opts = frozenset(subparser._option_string_actions.keys())
+    out = list(raw[: idx + 1])
+    i = idx + 1
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--":
+            out.extend(raw[i:])
+            break
+        if tok in opaque_opts and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            nxt_opt = nxt.split("=", 1)[0]
+            if nxt.startswith("-") and nxt != "--" and nxt_opt not in known_opts:
+                out.append(f"{tok}={nxt}")
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+class _DockerDevArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._mcp_subparsers: dict[str, argparse.ArgumentParser] = {}
+
+    def parse_args(self, args=None, namespace=None):
+        raw = sys.argv[1:] if args is None else list(args)
+        normalized = _normalize_mcp_grant_argv(raw, subparsers=self._mcp_subparsers)
+        return super().parse_args(normalized, namespace=namespace)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _DockerDevArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=_repo_default(),
                         help="main Fullmag checkout used for storage and Compose definitions")
     subparsers = parser.add_subparsers(dest="action", required=True)
@@ -3353,6 +3440,11 @@ def _parser() -> argparse.ArgumentParser:
     mcp_grant_revoke_target = mcp_grant_revoke_parser.add_mutually_exclusive_group(required=True)
     mcp_grant_revoke_target.add_argument("--grant-id", default=None)
     mcp_grant_revoke_target.add_argument("--all", action="store_true")
+    parser._mcp_subparsers = {
+        "mcp-grant-preview": mcp_grant_preview_parser,
+        "mcp-grant-issue": mcp_grant_issue_parser,
+        "mcp-grant-revoke": mcp_grant_revoke_parser,
+    }
     recreate_parser = subparsers.add_parser(
         "recreate",
         help="recreate the named development run while retaining its state and session store",

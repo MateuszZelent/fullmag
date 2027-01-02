@@ -27,12 +27,13 @@ _ACTIVE_SOLVER_BINARIES = frozenset({
     "fullmag-bin",
 })
 
-# Executed inside the group's persistent backend container.
-# Uses ONLY stdlib (`pathlib.Path`, never bare `Path`), validates `compute_queue.v1`
-# with `item["state"]`, resolves ledger via `FULLMAG_HOST_LEDGER_ROOT`
-# (`/host-ledger/ledger`), scans both `resource_leases` and
-# `preparation_resource_leases`, and fails closed on truncated/malformed state.
-_QUIESCENCE_PROBE_SCRIPT = r'''
+# Executed inside the group's persistent backend container (both standalone via
+# `_QUIESCENCE_PROBE_SCRIPT` and inline under the R21 exclusive `flock` inside
+# `_COMPILED_CHECK_SCRIPT`). Uses ONLY stdlib (`pathlib.Path`, never bare `Path`),
+# validates `compute_queue.v1` with `item["state"]`, resolves ledger via
+# `FULLMAG_HOST_LEDGER_ROOT` (`/host-ledger/ledger`), scans both `resource_leases`
+# and `preparation_resource_leases`, and fails closed on truncated/malformed state.
+_QUIESCENCE_PROBE_FUNCTIONS = r'''
 import json, os, pathlib, stat, urllib.error, urllib.request
 
 ACTIVE_RUN_STATUSES = {
@@ -51,310 +52,344 @@ SOLVER_BINARIES = {
 MAX_DOC_BYTES = 8 * 1024 * 1024
 MAX_LEASE_FILES = 10000
 
-solver_processes = []
-api_running = False
-for entry in pathlib.Path('/proc').iterdir():
-    if not entry.name.isdigit():
-        continue
-    try:
-        exe = os.path.basename(os.readlink(entry / 'exe'))
-    except OSError:
-        continue
-    if exe in SOLVER_BINARIES:
-        solver_processes.append(exe)
-    elif exe == 'fullmag-api':
-        api_running = True
 
-def _emit(phase, api_health=None, active_solve=False, active_run_status=None,
-          active_queue_items=0, active_reservations=0, active_local_leases=0,
-          active_preparation_leases=0, queue_states=None, probe_error=None):
-    print(json.dumps({
-        'phase': phase,
-        'api_health': api_health,
-        'active_solve': active_solve,
-        'active_run_status': active_run_status,
-        'active_queue_items': active_queue_items,
-        'queue_states': sorted(set(queue_states or [])),
-        'solver_processes': sorted(solver_processes),
-        'active_reservations': active_reservations,
-        'active_local_leases': active_local_leases,
-        'active_preparation_leases': active_preparation_leases,
-        'probe_error': probe_error,
-    }))
-
-def _read_bounded_json_file(path_obj, label):
-    if path_obj.is_symlink():
-        return None, f'{label}_symlink'
-    fd = None
-    try:
-        fd = os.open(path_obj, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_DOC_BYTES:
-            return None, f'{label}_unsafe_or_oversized'
-        data = bytearray()
-        while len(data) <= MAX_DOC_BYTES:
-            chunk = os.read(fd, min(65536, MAX_DOC_BYTES + 1 - len(data)))
-            if not chunk:
-                break
-            data.extend(chunk)
-        if len(data) > MAX_DOC_BYTES:
-            return None, f'{label}_oversized'
-        return json.loads(bytes(data).decode('utf-8')), None
-    except FileNotFoundError:
-        return None, 'not_found'
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None, f'{label}_unreadable_or_invalid'
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-# Check host resource ledger via FULLMAG_HOST_LEDGER_ROOT (/host-ledger/ledger).
-active_reservations = 0
-ledger_root_raw = os.environ.get('FULLMAG_HOST_LEDGER_ROOT', '/host-ledger/ledger').strip()
-ledger_root = pathlib.Path(ledger_root_raw or '/host-ledger/ledger')
-ledger_path = ledger_root / 'HOST_RESOURCE_LEDGER.json'
-if ledger_path.exists() or ledger_path.is_symlink():
-    ledger, ledger_err = _read_bounded_json_file(ledger_path, 'host_ledger')
-    if ledger_err is not None or not isinstance(ledger, dict) or not isinstance(ledger.get('reservations'), list):
-        _emit('probe-error', probe_error=ledger_err or 'host_ledger_invalid_shape')
-        raise SystemExit(0)
-    for item in ledger['reservations']:
-        if not isinstance(item, dict):
-            _emit('probe-error', probe_error='host_ledger_malformed_reservation')
-            raise SystemExit(0)
-        if item.get('state') != 'released':
-            active_reservations += 1
-
-# Check BOTH resource_leases and preparation_resource_leases without silent truncation.
-active_local_leases = 0
-active_preparation_leases = 0
-runs_env = os.environ.get('FULLMAG_RUNS_ROOT', '/state/runs/docker-all').strip()
-runs_root = pathlib.Path(runs_env or '/state/runs/docker-all') / 'session-store' / 'runs'
-if runs_root.is_symlink():
-    _emit('probe-error', active_reservations=active_reservations, probe_error='runs_root_symlink')
-    raise SystemExit(0)
-if runs_root.is_dir():
-    scanned = 0
-    for kind in ('resource_leases', 'preparation_resource_leases'):
-        for lease in runs_root.glob(f'*/{kind}/*/*.json'):
-            scanned += 1
-            if scanned > MAX_LEASE_FILES:
-                _emit(
-                    'probe-error',
-                    active_reservations=active_reservations,
-                    active_local_leases=active_local_leases,
-                    active_preparation_leases=active_preparation_leases,
-                    probe_error='lease_scan_truncated',
-                )
-                raise SystemExit(0)
-            doc, lease_err = _read_bounded_json_file(lease, kind)
-            if lease_err == 'not_found':
-                continue
-            if lease_err is not None or not isinstance(doc, dict):
-                _emit(
-                    'probe-error',
-                    active_reservations=active_reservations,
-                    active_local_leases=active_local_leases,
-                    active_preparation_leases=active_preparation_leases,
-                    probe_error=lease_err or f'{kind}_invalid_shape',
-                )
-                raise SystemExit(0)
-            if doc.get('state') != 'released' or not doc.get('released_at'):
-                active_local_leases += 1
-                if kind == 'preparation_resource_leases':
-                    active_preparation_leases += 1
-
-def api_get(path, *, auth_token=None):
-    headers = {'Accept': 'application/json', 'Host': '127.0.0.1:8081'}
-    if auth_token:
-        headers['Authorization'] = 'Bearer ' + auth_token
-    req = urllib.request.Request('http://127.0.0.1:8081' + path, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            raw = resp.read(256 * 1024 + 1)
-            if len(raw) > 256 * 1024:
-                return resp.status, None, 'response_too_large'
-            if not raw:
-                return resp.status, None, None
-            try:
-                return resp.status, json.loads(raw), None
-            except ValueError:
-                return resp.status, None, 'invalid_json'
-    except urllib.error.HTTPError as err:
-        return err.code, None, None
-    except OSError:
-        return None, None, 'connection_unavailable'
-
-# Step 1: Confirm fullmag-api liveness on unauthenticated /healthz before sending any Bearer token.
-hz_status, hz_doc, hz_err = api_get('/healthz')
-if hz_status is None:
-    _emit(
-        'pre-api' if not api_running else 'api-starting',
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-    )
-    raise SystemExit(0)
-if (hz_err is not None or hz_status != 200 or not isinstance(hz_doc, dict)
-        or hz_doc.get('service') != 'fullmag-api'):
-    _emit(
-        'api-error',
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-        probe_error=f'healthz_failed_status_{hz_status}_{hz_err or "bad_payload"}',
-    )
-    raise SystemExit(0)
-
-# Step 2: Query authenticated /v2 status endpoints using backend env or 0600 token file (never printed).
-def _read_auth_token():
-    raw_env = os.environ.get('FULLMAG_API_AUTH_TOKEN', '').strip()
-    if raw_env:
-        if '\r' in raw_env or '\n' in raw_env:
-            return None, 'invalid_auth_token_env'
-        return raw_env, None
-    raw_file = os.environ.get('FULLMAG_API_AUTH_TOKEN_FILE', '').strip()
-    if not raw_file:
-        return None, None
-    token_path = pathlib.Path(raw_file)
-    if not token_path.is_absolute() or any(part == '..' for part in token_path.parts):
-        return None, 'invalid_auth_token_file_path'
-    cur = pathlib.Path(token_path.anchor)
-    for part in token_path.parts[1:]:
-        cur /= part
+def probe_quiescence(api_base_url='http://127.0.0.1:8081'):
+    solver_processes = []
+    api_running = False
+    for entry in pathlib.Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
         try:
-            st = cur.lstat()
+            exe = os.path.basename(os.readlink(entry / 'exe'))
         except OSError:
-            return None, 'missing_auth_token_file'
-        if stat.S_ISLNK(st.st_mode):
-            return None, 'symlink_auth_token_file'
-    fd = None
-    try:
-        fd = os.open(token_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600
-                or st.st_size > 256):
-            return None, 'unsafe_auth_token_file'
-        raw = os.read(fd, 257)
-        if len(raw) > 256:
-            return None, 'oversized_auth_token_file'
-        val = raw.decode('ascii').strip()
-    except (OSError, UnicodeDecodeError):
-        return None, 'unreadable_auth_token_file'
-    finally:
-        if fd is not None:
-            os.close(fd)
-    if not val or '\r' in val or '\n' in val:
-        return None, 'invalid_auth_token_file_content'
-    return val, None
+            continue
+        if exe in SOLVER_BINARIES:
+            solver_processes.append(exe)
+        elif exe == 'fullmag-api':
+            api_running = True
 
-auth_token, auth_err = _read_auth_token()
-if auth_err is not None:
-    _emit(
-        'api-error',
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-        probe_error=auth_err,
-    )
-    raise SystemExit(0)
+    def _build(phase, api_health=None, active_solve=False, active_run_status=None,
+               active_queue_items=0, active_reservations=0, active_local_leases=0,
+               active_preparation_leases=0, queue_states=None, probe_error=None):
+        return {
+            'phase': phase,
+            'api_health': api_health,
+            'active_solve': active_solve,
+            'active_run_status': active_run_status,
+            'active_queue_items': active_queue_items,
+            'queue_states': sorted(set(queue_states or [])),
+            'solver_processes': sorted(solver_processes),
+            'active_reservations': active_reservations,
+            'active_local_leases': active_local_leases,
+            'active_preparation_leases': active_preparation_leases,
+            'probe_error': probe_error,
+        }
 
-health_status, health_doc, health_err = api_get('/v2/platform/health', auth_token=auth_token)
-if (health_err is not None or health_status != 200 or not isinstance(health_doc, dict)
-        or health_doc.get('status') not in {'ok', 'degraded'}
-        or type(health_doc.get('active_session')) is not bool):
-    _emit(
-        'api-error',
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-        probe_error=f'platform_health_status_{health_status}_{health_err or "invalid"}',
-    )
-    raise SystemExit(0)
+    def _read_bounded_json_file(path_obj, label):
+        if path_obj.is_symlink():
+            return None, f'{label}_symlink'
+        fd = None
+        try:
+            fd = os.open(path_obj, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_DOC_BYTES:
+                return None, f'{label}_unsafe_or_oversized'
+            data = bytearray()
+            while len(data) <= MAX_DOC_BYTES:
+                chunk = os.read(fd, min(65536, MAX_DOC_BYTES + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > MAX_DOC_BYTES:
+                return None, f'{label}_oversized'
+            return json.loads(bytes(data).decode('utf-8')), None
+        except FileNotFoundError:
+            return None, 'not_found'
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None, f'{label}_unreadable_or_invalid'
+        finally:
+            if fd is not None:
+                os.close(fd)
 
-api_health = health_doc['status']
-active_session = health_doc['active_session']
-phase = 'pre-api-diagnostic' if (api_health == 'degraded' and active_session is False) else 'api-live'
+    # Check host resource ledger via FULLMAG_HOST_LEDGER_ROOT (/host-ledger/ledger).
+    active_reservations = 0
+    ledger_root_raw = os.environ.get('FULLMAG_HOST_LEDGER_ROOT', '/host-ledger/ledger').strip()
+    ledger_root = pathlib.Path(ledger_root_raw or '/host-ledger/ledger')
+    ledger_path = ledger_root / 'HOST_RESOURCE_LEDGER.json'
+    if ledger_path.exists() or ledger_path.is_symlink():
+        ledger, ledger_err = _read_bounded_json_file(ledger_path, 'host_ledger')
+        if ledger_err is not None or not isinstance(ledger, dict) or not isinstance(ledger.get('reservations'), list):
+            return _build('probe-error', probe_error=ledger_err or 'host_ledger_invalid_shape')
+        for item in ledger['reservations']:
+            if not isinstance(item, dict):
+                return _build('probe-error', probe_error='host_ledger_malformed_reservation')
+            if item.get('state') != 'released':
+                active_reservations += 1
 
-# Validate real compute_queue.v1 schema using `item["state"]` (never `status`).
-# Any non-empty `items` (including pending_materialization, accepted, stopping)
-# or non-null `next_cursor` represents active durable queue work.
-q_status, q_doc, q_err = api_get('/v2/platform/compute/queue', auth_token=auth_token)
-if (q_err is not None or q_status != 200 or not isinstance(q_doc, dict)
-        or q_doc.get('schema_version') != 'compute_queue.v1'
-        or not isinstance(q_doc.get('revision'), str) or not q_doc['revision']
-        or not isinstance(q_doc.get('items'), list)):
-    _emit(
-        phase,
-        api_health=api_health,
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-        probe_error=f'compute_queue_status_{q_status}_{q_err or "invalid_schema"}',
-    )
-    raise SystemExit(0)
+    # Check BOTH resource_leases and preparation_resource_leases without silent truncation.
+    active_local_leases = 0
+    active_preparation_leases = 0
+    runs_env = os.environ.get('FULLMAG_RUNS_ROOT', '/state/runs/docker-all').strip()
+    runs_root = pathlib.Path(runs_env or '/state/runs/docker-all') / 'session-store' / 'runs'
+    if runs_root.is_symlink():
+        return _build('probe-error', active_reservations=active_reservations, probe_error='runs_root_symlink')
+    if runs_root.is_dir():
+        scanned = 0
+        for kind in ('resource_leases', 'preparation_resource_leases'):
+            for lease in runs_root.glob(f'*/{kind}/*/*.json'):
+                scanned += 1
+                if scanned > MAX_LEASE_FILES:
+                    return _build(
+                        'probe-error',
+                        active_reservations=active_reservations,
+                        active_local_leases=active_local_leases,
+                        active_preparation_leases=active_preparation_leases,
+                        probe_error='lease_scan_truncated',
+                    )
+                doc, lease_err = _read_bounded_json_file(lease, kind)
+                if lease_err == 'not_found':
+                    continue
+                if lease_err is not None or not isinstance(doc, dict):
+                    return _build(
+                        'probe-error',
+                        active_reservations=active_reservations,
+                        active_local_leases=active_local_leases,
+                        active_preparation_leases=active_preparation_leases,
+                        probe_error=lease_err or f'{kind}_invalid_shape',
+                    )
+                if doc.get('state') != 'released' or not doc.get('released_at'):
+                    active_local_leases += 1
+                    if kind == 'preparation_resource_leases':
+                        active_preparation_leases += 1
 
-queue_states = []
-for item in q_doc['items']:
-    if not isinstance(item, dict) or not isinstance(item.get('state'), str) or not item['state']:
-        _emit(
+    def api_get(path, *, auth_token=None):
+        headers = {'Accept': 'application/json', 'Host': '127.0.0.1:8081'}
+        if auth_token:
+            headers['Authorization'] = 'Bearer ' + auth_token
+        req = urllib.request.Request(api_base_url + path, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read(256 * 1024 + 1)
+                if len(raw) > 256 * 1024:
+                    return resp.status, None, 'response_too_large'
+                if not raw:
+                    return resp.status, None, None
+                try:
+                    return resp.status, json.loads(raw), None
+                except ValueError:
+                    return resp.status, None, 'invalid_json'
+        except urllib.error.HTTPError as err:
+            return err.code, None, None
+        except OSError:
+            return None, None, 'connection_unavailable'
+
+    # Step 1: Confirm fullmag-api liveness on unauthenticated /healthz before sending any Bearer token.
+    hz_status, hz_doc, hz_err = api_get('/healthz')
+    if hz_status is None:
+        return _build(
+            'pre-api' if not api_running else 'api-starting',
+            active_reservations=active_reservations,
+            active_local_leases=active_local_leases,
+            active_preparation_leases=active_preparation_leases,
+        )
+    if (hz_err is not None or hz_status != 200 or not isinstance(hz_doc, dict)
+            or hz_doc.get('service') != 'fullmag-api'):
+        return _build(
+            'api-error',
+            active_reservations=active_reservations,
+            active_local_leases=active_local_leases,
+            active_preparation_leases=active_preparation_leases,
+            probe_error=f'healthz_failed_status_{hz_status}_{hz_err or "bad_payload"}',
+        )
+
+    # Step 2: Query authenticated /v2 status endpoints using backend env or 0600 token file (never printed).
+    def _read_auth_token():
+        raw_env = os.environ.get('FULLMAG_API_AUTH_TOKEN', '').strip()
+        if raw_env:
+            if '\r' in raw_env or '\n' in raw_env:
+                return None, 'invalid_auth_token_env'
+            return raw_env, None
+        raw_file = os.environ.get('FULLMAG_API_AUTH_TOKEN_FILE', '').strip()
+        if not raw_file:
+            return None, None
+        token_path = pathlib.Path(raw_file)
+        if not token_path.is_absolute() or any(part == '..' for part in token_path.parts):
+            return None, 'invalid_auth_token_file_path'
+        cur = pathlib.Path(token_path.anchor)
+        for part in token_path.parts[1:]:
+            cur /= part
+            try:
+                st = cur.lstat()
+            except OSError:
+                return None, 'missing_auth_token_file'
+            if stat.S_ISLNK(st.st_mode):
+                return None, 'symlink_auth_token_file'
+        fd = None
+        try:
+            fd = os.open(token_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                    or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600
+                    or st.st_size > 256):
+                return None, 'unsafe_auth_token_file'
+            raw = os.read(fd, 257)
+            if len(raw) > 256:
+                return None, 'oversized_auth_token_file'
+            val = raw.decode('ascii').strip()
+        except (OSError, UnicodeDecodeError):
+            return None, 'unreadable_auth_token_file'
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if not val or '\r' in val or '\n' in val:
+            return None, 'invalid_auth_token_file_content'
+        return val, None
+
+    auth_token, auth_err = _read_auth_token()
+    if auth_err is not None:
+        return _build(
+            'api-error',
+            active_reservations=active_reservations,
+            active_local_leases=active_local_leases,
+            active_preparation_leases=active_preparation_leases,
+            probe_error=auth_err,
+        )
+
+    health_status, health_doc, health_err = api_get('/v2/platform/health', auth_token=auth_token)
+    if (health_err is not None or health_status != 200 or not isinstance(health_doc, dict)
+            or health_doc.get('status') not in {'ok', 'degraded'}
+            or type(health_doc.get('active_session')) is not bool):
+        return _build(
+            'api-error',
+            active_reservations=active_reservations,
+            active_local_leases=active_local_leases,
+            active_preparation_leases=active_preparation_leases,
+            probe_error=f'platform_health_status_{health_status}_{health_err or "invalid"}',
+        )
+
+    api_health = health_doc['status']
+    active_session = health_doc['active_session']
+    phase = 'pre-api-diagnostic' if (api_health == 'degraded' and active_session is False) else 'api-live'
+
+    # Validate real compute_queue.v1 schema using `item["state"]` (never `status`).
+    # Any non-empty `items` (including pending_materialization, accepted, stopping)
+    # or non-null `next_cursor` represents active durable queue work.
+    q_status, q_doc, q_err = api_get('/v2/platform/compute/queue', auth_token=auth_token)
+    if (q_err is not None or q_status != 200 or not isinstance(q_doc, dict)
+            or q_doc.get('schema_version') != 'compute_queue.v1'
+            or not isinstance(q_doc.get('revision'), str) or not q_doc['revision']
+            or not isinstance(q_doc.get('items'), list)):
+        return _build(
             phase,
             api_health=api_health,
             active_reservations=active_reservations,
             active_local_leases=active_local_leases,
             active_preparation_leases=active_preparation_leases,
-            probe_error='compute_queue_malformed_item_state',
+            probe_error=f'compute_queue_status_{q_status}_{q_err or "invalid_schema"}',
         )
-        raise SystemExit(0)
-    queue_states.append(item['state'].lower())
 
-active_queue_items = len(q_doc['items'])
-if q_doc.get('next_cursor') is not None and active_queue_items == 0:
-    _emit(
-        phase,
-        api_health=api_health,
-        active_reservations=active_reservations,
-        active_local_leases=active_local_leases,
-        active_preparation_leases=active_preparation_leases,
-        probe_error='compute_queue_unexpected_cursor_with_empty_page',
-    )
-    raise SystemExit(0)
+    queue_states = []
+    for item in q_doc['items']:
+        if not isinstance(item, dict) or not isinstance(item.get('state'), str) or not item['state']:
+            return _build(
+                phase,
+                api_health=api_health,
+                active_reservations=active_reservations,
+                active_local_leases=active_local_leases,
+                active_preparation_leases=active_preparation_leases,
+                probe_error='compute_queue_malformed_item_state',
+            )
+        queue_states.append(item['state'].lower())
 
-active_solve = False
-active_run_status = None
-if active_session is True:
-    r_status, r_doc, r_err = api_get('/v2/sessions/current/simulation/runs/current', auth_token=auth_token)
-    if r_status == 200 and r_err is None and isinstance(r_doc, dict):
-        status_value = str(r_doc.get('status', '')).lower()
-        active_run_status = status_value or None
-        if status_value in ACTIVE_RUN_STATUSES:
-            active_solve = True
-    elif r_status not in {204, 404}:
-        _emit(
+    active_queue_items = len(q_doc['items'])
+    if q_doc.get('next_cursor') is not None and active_queue_items == 0:
+        return _build(
             phase,
             api_health=api_health,
-            active_queue_items=active_queue_items,
             active_reservations=active_reservations,
             active_local_leases=active_local_leases,
             active_preparation_leases=active_preparation_leases,
-            queue_states=queue_states,
-            probe_error=f'current_run_status_{r_status}_{r_err or "invalid"}',
+            probe_error='compute_queue_unexpected_cursor_with_empty_page',
         )
-        raise SystemExit(0)
 
-_emit(
-    phase,
-    api_health=api_health,
-    active_solve=active_solve,
-    active_run_status=active_run_status,
-    active_queue_items=active_queue_items,
-    active_reservations=active_reservations,
-    active_local_leases=active_local_leases,
-    active_preparation_leases=active_preparation_leases,
-    queue_states=queue_states,
-)
+    active_solve = False
+    active_run_status = None
+    if active_session is True:
+        r_status, r_doc, r_err = api_get('/v2/sessions/current/simulation/runs/current', auth_token=auth_token)
+        if r_status == 200 and r_err is None and isinstance(r_doc, dict):
+            status_value = str(r_doc.get('status', '')).lower()
+            active_run_status = status_value or None
+            if status_value in ACTIVE_RUN_STATUSES:
+                active_solve = True
+        elif r_status not in {204, 404}:
+            return _build(
+                phase,
+                api_health=api_health,
+                active_queue_items=active_queue_items,
+                active_reservations=active_reservations,
+                active_local_leases=active_local_leases,
+                active_preparation_leases=active_preparation_leases,
+                queue_states=queue_states,
+                probe_error=f'current_run_status_{r_status}_{r_err or "invalid"}',
+            )
+
+    return _build(
+        phase,
+        api_health=api_health,
+        active_solve=active_solve,
+        active_run_status=active_run_status,
+        active_queue_items=active_queue_items,
+        active_reservations=active_reservations,
+        active_local_leases=active_local_leases,
+        active_preparation_leases=active_preparation_leases,
+        queue_states=queue_states,
+    )
+
+
+def check_quiescence_in_lock(evidence):
+    probe_error = evidence.get('probe_error')
+    if probe_error is not None:
+        return (
+            'quiescence_probe_failed_under_exclusion_lock',
+            f'quiescence probe failed under compiled verification exclusion lock ({probe_error}); no MCP checks were run.',
+        )
+    if evidence.get('active_solve') is True:
+        return (
+            'active_solve_detected_under_exclusion_lock',
+            f"active_solve_detected_under_exclusion_lock: active_run_status={evidence.get('active_run_status')!r}",
+        )
+    if int(evidence.get('active_queue_items', 0)) > 0:
+        states = evidence.get('queue_states') or []
+        detail = f" ({', '.join(states)})" if states else ''
+        return (
+            'active_solve_detected_under_exclusion_lock',
+            f"active_solve_detected_under_exclusion_lock: active_queue_items={evidence['active_queue_items']}{detail}",
+        )
+    solver_procs = evidence.get('solver_processes') or []
+    if solver_procs:
+        return (
+            'active_solve_detected_under_exclusion_lock',
+            f"active_solve_detected_under_exclusion_lock: solver_processes={','.join(solver_procs)}",
+        )
+    if (
+        int(evidence.get('active_reservations', 0)) > 0
+        or int(evidence.get('active_local_leases', 0)) > 0
+        or int(evidence.get('active_preparation_leases', 0)) > 0
+    ):
+        return (
+            'active_solve_detected_under_exclusion_lock',
+            'active_solve_detected_under_exclusion_lock: active reservation or local compute/preparation lease',
+        )
+    phase = evidence.get('phase')
+    if phase not in {'pre-api', 'pre-api-diagnostic', 'api-live'}:
+        return (
+            'quiescence_probe_failed_under_exclusion_lock',
+            f'indeterminate_backend_phase_under_exclusion_lock: phase={phase!r}',
+        )
+    return None
 '''
+
+_QUIESCENCE_PROBE_SCRIPT = _QUIESCENCE_PROBE_FUNCTIONS + "\nprint(json.dumps(probe_quiescence()))\n"
 
 
 def _read_worktree_registry_record(layout: Mapping[str, object]) -> dict | None:

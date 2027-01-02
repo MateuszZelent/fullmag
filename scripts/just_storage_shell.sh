@@ -1007,43 +1007,43 @@ case "${recipe}" in
     elif [[ "${recipe}" =~ ${docker_dev_mcp_check_pattern} ]]; then
       docker_dev_args+=(mcp-check --source-root "${BASH_REMATCH[1]}" --case "${BASH_REMATCH[2]}")
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_preview_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-preview --source-root "${BASH_REMATCH[1]}")
+      docker_dev_args+=(mcp-grant-preview "--source-root=${BASH_REMATCH[1]}")
       if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
-        docker_dev_args+=(--session-id "${BASH_REMATCH[3]}")
+        docker_dev_args+=("--session-id=${BASH_REMATCH[3]}")
       else
-        docker_dev_args+=(--session-id-b64 "${BASH_REMATCH[4]}")
+        docker_dev_args+=("--session-id-b64=${BASH_REMATCH[4]}")
       fi
-      if [[ -n "${BASH_REMATCH[6]:-}" ]]; then docker_dev_args+=(--principal-id "${BASH_REMATCH[6]}"); fi
-      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[8]}"); fi
-      if [[ -n "${BASH_REMATCH[10]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[10]}"); fi
+      if [[ -n "${BASH_REMATCH[6]:-}" ]]; then docker_dev_args+=("--principal-id=${BASH_REMATCH[6]}"); fi
+      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then docker_dev_args+=("--ttl-seconds=${BASH_REMATCH[8]}"); fi
+      if [[ -n "${BASH_REMATCH[10]:-}" ]]; then docker_dev_args+=("--permissions=${BASH_REMATCH[10]}"); fi
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_issue_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-issue --source-root "${BASH_REMATCH[1]}")
+      docker_dev_args+=(mcp-grant-issue "--source-root=${BASH_REMATCH[1]}")
       if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
-        docker_dev_args+=(--session-id "${BASH_REMATCH[3]}")
+        docker_dev_args+=("--session-id=${BASH_REMATCH[3]}")
       else
-        docker_dev_args+=(--session-id-b64 "${BASH_REMATCH[4]}")
+        docker_dev_args+=("--session-id-b64=${BASH_REMATCH[4]}")
       fi
-      docker_dev_args+=(--principal-id "${BASH_REMATCH[5]}" --expected-api-instance-id "${BASH_REMATCH[6]}")
+      docker_dev_args+=("--principal-id=${BASH_REMATCH[5]}" "--expected-api-instance-id=${BASH_REMATCH[6]}")
       if [[ -n "${BASH_REMATCH[8]:-}" ]]; then
-        docker_dev_args+=(--expected-session-epoch "${BASH_REMATCH[8]}")
+        docker_dev_args+=("--expected-session-epoch=${BASH_REMATCH[8]}")
       else
-        docker_dev_args+=(--expected-session-epoch-b64 "${BASH_REMATCH[9]}")
+        docker_dev_args+=("--expected-session-epoch-b64=${BASH_REMATCH[9]}")
       fi
       if [[ -n "${BASH_REMATCH[11]:-}" ]]; then
-        docker_dev_args+=(--expected-request-scope-epoch "${BASH_REMATCH[11]}")
+        docker_dev_args+=("--expected-request-scope-epoch=${BASH_REMATCH[11]}")
       else
-        docker_dev_args+=(--expected-request-scope-epoch-b64 "${BASH_REMATCH[12]}")
+        docker_dev_args+=("--expected-request-scope-epoch-b64=${BASH_REMATCH[12]}")
       fi
-      docker_dev_args+=(--token-out-file "${BASH_REMATCH[13]}")
-      if [[ -n "${BASH_REMATCH[15]:-}" ]]; then docker_dev_args+=(--preview-id "${BASH_REMATCH[15]}"); fi
-      if [[ -n "${BASH_REMATCH[17]:-}" ]]; then docker_dev_args+=(--ttl-seconds "${BASH_REMATCH[17]}"); fi
-      if [[ -n "${BASH_REMATCH[19]:-}" ]]; then docker_dev_args+=(--permissions "${BASH_REMATCH[19]}"); fi
+      docker_dev_args+=("--token-out-file=${BASH_REMATCH[13]}")
+      if [[ -n "${BASH_REMATCH[15]:-}" ]]; then docker_dev_args+=("--preview-id=${BASH_REMATCH[15]}"); fi
+      if [[ -n "${BASH_REMATCH[17]:-}" ]]; then docker_dev_args+=("--ttl-seconds=${BASH_REMATCH[17]}"); fi
+      if [[ -n "${BASH_REMATCH[19]:-}" ]]; then docker_dev_args+=("--permissions=${BASH_REMATCH[19]}"); fi
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_list_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-list --source-root "${BASH_REMATCH[1]}")
+      docker_dev_args+=(mcp-grant-list "--source-root=${BASH_REMATCH[1]}")
     elif [[ "${recipe}" =~ ${docker_dev_mcp_grant_revoke_pattern} ]]; then
-      docker_dev_args+=(mcp-grant-revoke --source-root "${BASH_REMATCH[1]}")
+      docker_dev_args+=(mcp-grant-revoke "--source-root=${BASH_REMATCH[1]}")
       if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
-        docker_dev_args+=(--grant-id "${BASH_REMATCH[3]}")
+        docker_dev_args+=("--grant-id=${BASH_REMATCH[3]}")
       else
         docker_dev_args+=(--all)
       fi

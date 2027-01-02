@@ -59,6 +59,7 @@ from docker_mcp_catalog import (
 from docker_mcp_probe import (
     _ACTIVE_RUN_STATUSES,
     _ACTIVE_SOLVER_BINARIES,
+    _QUIESCENCE_PROBE_FUNCTIONS,
     _QUIESCENCE_PROBE_SCRIPT,
     _probe_backend_quiescence as _probe_backend_quiescence_impl,
     _read_worktree_registry_record,
@@ -71,12 +72,82 @@ from docker_mcp_probe import (
 )
 
 
+# Shared kernel-flock exclusion lock (R21) inside container-private tmpfs `/tmp`
+# (never inside `/opt/fullmag/runtime-control`). Compiled MCP gates acquire
+# LOCK_EX | LOCK_NB and verify quiescence under the lock before compiling;
+# `fullmag-api` Compute admission acquires LOCK_SH | LOCK_NB before publishing
+# durable queue/RunIntent state. Read-only `acceptance` (P09) and `interpreted`
+# (P00) checks never acquire this lock so live Solve observation stays unblocked.
+COMPILED_VERIFICATION_LOCK_PATH = "/tmp/fullmag-dev-locks/compiled-verification.lock"
+COMPILED_VERIFICATION_LOCK_ENV = "FULLMAG_COMPILED_VERIFICATION_LOCK_PATH"
+
+
 # Guest execution wrapper serialized by /build/.fullmag-backend-runtime.lock so
-# compiled Rust tests never collide with package builds or maintenance.
-_COMPILED_CHECK_SCRIPT = inspect.getsource(apply_qa_environment) + r'''
+# compiled Rust tests never collide with package builds or maintenance, and for
+# `execution_kind == "compiled"` additionally serialized by
+# `/tmp/fullmag-dev-locks/compiled-verification.lock` against Compute admission.
+_COMPILED_CHECK_SCRIPT = (
+    inspect.getsource(apply_qa_environment)
+    + "\n"
+    + _QUIESCENCE_PROBE_FUNCTIONS
+    + r'''
 import fcntl, os, pathlib, stat, subprocess, sys
+
+
+def _open_compiled_verification_lock():
+    raw_path = os.environ.get(
+        'FULLMAG_COMPILED_VERIFICATION_LOCK_PATH',
+        '/tmp/fullmag-dev-locks/compiled-verification.lock',
+    ).strip() or '/tmp/fullmag-dev-locks/compiled-verification.lock'
+    lock_path = pathlib.Path(raw_path)
+    if not lock_path.is_absolute() or any(part == '..' for part in lock_path.parts):
+        raise RuntimeError('invalid compiled verification lock path')
+    parent = lock_path.parent
+    cur = pathlib.Path(parent.anchor)
+    for part in parent.parts[1:]:
+        cur = cur / part
+        if cur == parent:
+            break
+        st = cur.lstat()
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            raise RuntimeError('compiled verification lock ancestor is not a real directory')
+    try:
+        os.mkdir(parent, 0o700)
+    except FileExistsError:
+        pass
+    parent_st = parent.lstat()
+    if (
+        not stat.S_ISDIR(parent_st.st_mode)
+        or stat.S_ISLNK(parent_st.st_mode)
+        or parent_st.st_uid != os.geteuid()
+        or (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0
+    ):
+        raise RuntimeError('unsafe compiled verification lock directory')
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+        ):
+            raise RuntimeError('unsafe compiled verification lock file')
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+execution_kind = sys.argv[1]
+if execution_kind not in ('compiled', 'interpreted', 'acceptance'):
+    raise RuntimeError(f'unsupported MCP check execution kind: {execution_kind!r}')
+runner = sys.argv[2]
+cmd = sys.argv[3:]
 root = pathlib.Path('/build')
 fd = os.open(root / '.fullmag-backend-runtime.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+compute_fd = None
 try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -87,12 +158,30 @@ try:
         print("backend build lock is busy, no MCP checks were run for this command. "
               "Retry after package build or maintenance finishes.", file=sys.stderr)
         sys.exit(75)
-    runner = sys.argv[1]
-    cmd = sys.argv[2:]
+    if execution_kind == 'compiled':
+        compute_fd = _open_compiled_verification_lock()
+        try:
+            fcntl.flock(compute_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("compiled verification exclusion lock is busy (active Compute admission or "
+                  "concurrent compiled check); no MCP checks were run for this command.", file=sys.stderr)
+            sys.exit(75)
+        in_lock_failure = check_quiescence_in_lock(probe_quiescence())
+        if in_lock_failure is not None:
+            print(in_lock_failure[1], file=sys.stderr)
+            sys.exit(75)
     environment = dict(os.environ)
     if runner == 'cargo-test':
         apply_qa_environment(root, environment)
         environment['CARGO_BUILD_JOBS'] = '2'
+        # Isolate in-process cargo unit tests from the live container exclusion lock
+        # already held by this wrapper so test-only routers do not self-deadlock.
+        child_lock_dir = root / 'verification' / 'authoring-contracts' / 'tmp' / 'test-locks'
+        child_lock_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(child_lock_dir, 0o700)
+        environment['FULLMAG_COMPILED_VERIFICATION_LOCK_PATH'] = str(
+            child_lock_dir / 'compiled-verification.lock'
+        )
         cwd = '/opt/fullmag/source'
     elif runner == 'python-unittest':
         tmp = root / 'verification' / 'mcp-check-tmp'
@@ -112,11 +201,15 @@ try:
         tmp.mkdir(parents=True, exist_ok=True)
         environment.update(TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE='1')
         cwd = '/opt/fullmag/source'
-    result = subprocess.call(cmd, cwd=cwd, env=environment, pass_fds=(fd,))
+    pass_fds = (fd, compute_fd) if compute_fd is not None else (fd,)
+    result = subprocess.call(cmd, cwd=cwd, env=environment, pass_fds=pass_fds)
 finally:
+    if compute_fd is not None:
+        os.close(compute_fd)
     os.close(fd)
 sys.exit(result)
 '''
+)
 
 
 def _select_backend_container(control: BuildControl) -> Mapping[str, object] | None:
@@ -280,6 +373,7 @@ def _run_in_backend(
     cmd: McpCommandSpec,
     operation: dict,
     *,
+    execution_kind: str = "compiled",
     timeout_seconds: int = 3600,
 ) -> tuple[int, bytes, bytes]:
     nonce = uuid4().hex
@@ -297,6 +391,7 @@ def _run_in_backend(
         "-B",
         "-c",
         _COMPILED_CHECK_SCRIPT,
+        execution_kind,
         cmd.runner,
         *cmd.argv,
     ]
@@ -382,6 +477,12 @@ def build_report(
         "skipped": sum(int(item["test_counts"]["skipped"]) for item in command_results),
     }
     preflight: dict[str, object] = {"quiescence": dict(quiescence_evidence)}
+    if case_spec.execution_kind == "compiled":
+        preflight["compute_exclusion_lock"] = {
+            "lock_path": COMPILED_VERIFICATION_LOCK_PATH,
+            "env_override": COMPILED_VERIFICATION_LOCK_ENV,
+            "mode": "flock_exclusive_with_in_lock_quiescence",
+        }
     if post_quiescence_evidence is not None:
         preflight["post_quiescence"] = dict(post_quiescence_evidence)
     return {
@@ -543,7 +644,11 @@ def run_mcp_check_unmanaged(args) -> int:
             else:
                 assert backend_id is not None
                 cmd_exit, raw_out, raw_err = _run_in_backend(
-                    backend_id, cargo_home, cmd, operation
+                    backend_id,
+                    cargo_home,
+                    cmd,
+                    operation,
+                    execution_kind=case_spec.execution_kind,
                 )
             duration_ms = round((time.monotonic() - started) * 1000)
             all_stdout.append(raw_out)
@@ -563,6 +668,15 @@ def run_mcp_check_unmanaged(args) -> int:
             cmd_ok = cmd_exit == 0 and counts["ok"]
             if cmd_exit == 75 and "backend build lock is busy" in err_text:
                 cmd_reason = "backend_build_lock_busy"
+            elif cmd_exit == 75 and "compiled verification exclusion lock is busy" in err_text:
+                cmd_reason = "compiled_verification_lock_busy"
+            elif cmd_exit == 75 and "active_solve_detected_under_exclusion_lock" in err_text:
+                cmd_reason = "active_solve_detected_under_exclusion_lock"
+            elif cmd_exit == 75 and (
+                "quiescence probe failed under compiled verification exclusion lock" in err_text
+                or "indeterminate_backend_phase_under_exclusion_lock" in err_text
+            ):
+                cmd_reason = "quiescence_probe_failed_under_exclusion_lock"
             elif cmd_exit != 0:
                 cmd_reason = (
                     counts["reason"] if counts["reason"] != "ok" else f"command_exited_{cmd_exit}"
@@ -593,7 +707,15 @@ def run_mcp_check_unmanaged(args) -> int:
             })
 
             if not cmd_ok:
-                exit_code = 75 if cmd_reason == "backend_build_lock_busy" else (cmd_exit if cmd_exit != 0 else 1)
+                if cmd_exit == 75 and cmd_reason in {
+                    "backend_build_lock_busy",
+                    "compiled_verification_lock_busy",
+                    "active_solve_detected_under_exclusion_lock",
+                    "quiescence_probe_failed_under_exclusion_lock",
+                }:
+                    exit_code = 75
+                else:
+                    exit_code = cmd_exit if cmd_exit != 0 else 1
                 overall_reason = f"{cmd.name}:{cmd_reason}"
                 break
 
