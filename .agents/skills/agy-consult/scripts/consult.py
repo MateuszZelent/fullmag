@@ -18,10 +18,16 @@ import tempfile
 import time
 import uuid
 
-# Python -I omits the script directory. Load only this sibling, never a module from cwd.
-spec = importlib.util.spec_from_file_location("agy_workflow", Path(__file__).with_name("agy_workflow.py"))
-workflow = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(workflow)
+# Python -I omits the script directory. Load only trusted siblings, never modules from cwd.
+def sibling(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+workflow = sibling("agy_workflow")
+reports = sibling("agy_report")
 
 HOME = Path.home()
 BASE = HOME / ".local/state/agy-consult"
@@ -244,7 +250,7 @@ def run(argv, folder, data, timeout, review=None, *, pass_fds=()):
             if term in detail:
                 reason = term.decode()
                 break
-        raise Stop(f"agy stopped ({reason}, exit {proc.returncode}). Check locally before continuing.")
+        raise Stop(f"agy stopped ({reason}, exit {proc.returncode}). Check locally before continuing.", "cli_exit")
     return stdout
 
 
@@ -337,7 +343,8 @@ def register_project():
     if Path(__file__).resolve(strict=True) != root / script:
         raise Stop("Run register-project with the helper in the current checkout.")
     git("-C", str(root), "ls-files", "--error-unmatch", "--", str(script),
-        str(script.with_name("project_guard.py")), str(script.with_name("agy_workflow.py")))
+        str(script.with_name("project_guard.py")), str(script.with_name("agy_workflow.py")),
+        str(script.with_name("agy_report.py")))
     private_dir(BASE)
     # Exclusive creation preserves the user's existing choice, including on races.
     try:
@@ -602,7 +609,7 @@ def check_id(value):
 
 
 class Review:
-    def __init__(self, path, state, folder, timeout, files=(), staging=None, markers=None):
+    def __init__(self, path, state, folder, timeout, files=(), staging=None, markers=None, report=None):
         self.path = path
         self.state = state
         self.folder = folder
@@ -610,6 +617,7 @@ class Review:
         self.files = files
         self.staging = staging
         self.markers = markers or {}
+        self.report = report
         self.finished_chunks = set()
         self.verified_chunks = 0
         self.ambiguous = set()
@@ -623,7 +631,7 @@ class Review:
 
     def apply_receipts(self, answer):
         """An opening/closing pair is useful only for the exact DONE read that could expose it."""
-        receipt = re.compile(r"^[ \t]*AGY_READ[ \t]+([a-f0-9]{8})[ \t]+([a-f0-9]{8})[ \t]*\r?$", re.M)
+        receipt = reports.RECEIPT
         returned = set(receipt.findall(answer))
         for name, spans in self.markers.items():
             if name in self.ambiguous:
@@ -735,7 +743,10 @@ class Review:
             self.init_id = init_id
             self.state["conversation_id"] = init_id
             save(self.path, self.state)
+            if self.report:
+                self.report.write(self)
             print(json.dumps({"event": "init", "topic": self.state["topic"],
+                              "report_path": self.state.get("report_path"),
                               "conversation_id": init_id, "resume_command": f"agy --resume {init_id}"}),
                   file=sys.stderr, flush=True)
         elif self.init_id and kind == "step_update":
@@ -764,11 +775,15 @@ class Review:
             elif (step.get("step_type") not in {"user_input", "system_message", "agent_response", "checkpoint"}
                     or step.get("tool_name") or step.get("tool_info") or step.get("subagent_info")):
                 raise Stop("Unexpected action during review.")
+            elif self.report and step["step_type"] == "agent_response":
+                self.report.progress(self, step)
         elif self.init_id and kind == "result":
-            self.result = event["result"]
-            if not isinstance(self.result, dict):
+            if not isinstance(event["result"], dict):
                 raise Stop("Malformed result.")
+            self.result = event["result"]
             self.elapsed = time.monotonic() - self.started
+            if self.report:
+                self.report.write(self)
         else:
             raise Stop("Unknown or out-of-order CLI event.")
 
@@ -786,6 +801,8 @@ class Review:
 
     def answer(self):
         result = self.result
+        if result is None:
+            raise Stop("Missing final result.", "no_result")
         if not result or result.get("denied_actions") or result["status"] != "SUCCESS":
             raise Stop("Missing or incomplete answer.")
         if check_id(result["conversation_id"]) != self.init_id:
@@ -814,7 +831,7 @@ class Review:
                                " files with conflicting reads).")
                 raise Stop(reason, "incomplete_reads", reads)
         if self.files and not self.reads:
-            raise Stop("CLI did not confirm a source read.")
+            raise Stop("CLI did not confirm a source read.", "incomplete_reads")
         return answer
 
 
@@ -901,8 +918,11 @@ def turn(args, state, path, empty, folders, text, stack):
     model = state["model"]
     timeout = 60 * (args.timeout_minutes or TIMEOUT_MINUTES[model])
     token = preview_id(path.parent.parent, args.command, state, message, timeout, manifest)
+    report_path = path.parent / "reports" / f"turn-{state['turns'] + 1:06d}.md"
+    report_label = "~/" + str(report_path.relative_to(HOME))
     if not args.send:
         return {**public_state(state), "status": "preview", "command": args.command,
+                "report_path": report_label,
                 "destination": "Google Antigravity",
                 "billing": "subscription-only", "preview_id": token, "files": sorted(manifest),
                 "changes": changes(state.get("manifest"), manifest),
@@ -954,13 +974,28 @@ def turn(args, state, path, empty, folders, text, stack):
     if folders:
         project_scope(state["directories"], state)
     # If interrupted, never silently send the same message a second time.
-    state["status"] = "unconfirmed"
+    private_dir(report_path.parent)
+    report = reports.TurnReport(report_path, state, args.command, getattr(args, "step", None))
+    state.update(status="unconfirmed", report_path=report_label)
     save(path, state)
-    review = Review(path, state, folder, timeout, sources, staging, markers)
+    review = Review(path, state, folder, timeout, sources, staging, markers, report)
     # The host launches in the selected checkout. Only the child sees the alias.
     host_cwd = folders[0] if folders else (Path.cwd() if project else empty)
-    run(argv, host_cwd, data, timeout + EXIT_GRACE_SECONDS, review, pass_fds=fds)
-    answer = review.answer()
+    try:
+        run(argv, host_cwd, data, timeout + EXIT_GRACE_SECONDS, review, pass_fds=fds)
+        answer = review.answer()
+        report.write(review, answer=answer)
+    except (Stop, ValueError, OSError, TypeError, KeyError, AttributeError,
+            subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        if isinstance(exc, (KeyboardInterrupt, json.JSONDecodeError, UnicodeDecodeError)):
+            exc = Stop("Interrupted response stream.", "interrupted")
+        exc.report_path = report_label
+        try:
+            report.write(review, error=getattr(exc, "code", "stopped"))
+        except (OSError, UnicodeError):
+            # Keep the last durable snapshot and the original failure.
+            pass
+        raise exc
     if after is not None:
         state["workflow"] = after
     state.update(status="ready", turns=state["turns"] + 1, manifest=manifest)
@@ -1036,6 +1071,8 @@ if __name__ == "__main__":
         msg = str(e) if isinstance(e, (Stop, workflow.PhaseError)) else type(e).__name__
         code = e.code if isinstance(e, Stop) else "stopped"
         error = {"status": "stopped", "code": code, "reason": msg}
+        if hasattr(e, "report_path"):
+            error["report_path"] = e.report_path
         if isinstance(e, Stop) and e.coverage is not None:
             error["read_coverage"] = e.coverage
         print(json.dumps(error), file=sys.stderr)
