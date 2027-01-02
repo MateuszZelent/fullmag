@@ -1,25 +1,31 @@
 # Specyfikacja publicznego kontraktu Fullmag MCP — `observer.v1`
 
 - **Identyfikator schematu:** `fullmag.mcp.observer.v1`
-- **Data wersji:** 1 stycznia 2027 r.
+- **Data wersji:** 2 stycznia 2027 r. (kwalifikacja G0 + G1 na commicie `2cd12eb78f4fef7dcd2512cefb8ebb1f2ee8e99a`)
 - **Decyzja architektoniczna:** [ADR 0098](../adr/0098-fullmag-mcp-observer-v1.md)
-- **Powiązane kontrakty:** [Resource-First Control Room API v2](resource-first-control-room-api-v2.md), [Capability Matrix v0](capability-matrix-v0.md), [ADR 0069](../adr/0069-control-room-instance-tabs.md), [ADR 0091](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md), [ADR 0092](../adr/0092-workspace-limits-and-budget-approvals.md).
+- **Przewodnik operacyjny i raport P09:** [Przewodnik operatora MCP](../guides/fullmag-mcp-observer.md)
+- **Powiązane kontrakty:** [Resource-First Control Room API v2](resource-first-control-room-api-v2.md) (§9 — rozdział `/v2/mcp`), [Capability Matrix v0](capability-matrix-v0.md), [ADR 0069](../adr/0069-control-room-instance-tabs.md), [ADR 0091](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md), [ADR 0092](../adr/0092-workspace-limits-and-budget-approvals.md).
 
 ## Stan weryfikacji i zakres dokumentu
 
-Niniejsza specyfikacja definiuje publiczny kontrakt lokalnego obserwatora MCP (`observer.v1`, etapy P00–P09) oraz jawnie oddziela zakres zweryfikowany od prac w toku i przyszłych rozszerzeń:
+Niniejsza specyfikacja definiuje publiczny kontrakt lokalnego obserwatora MCP (`observer.v1`, etapy `P00`–`P09`) oraz jawnie oddziela zakres zweryfikowany od punktów `NOT VERIFIED` i przyszłych rozszerzeń `OUT OF SCOPE`:
 
-| Obszar | Etap | Status dowodowy |
+| Obszar | Etap | Status dowodowy (grupa Docker DEV, `source_stable: true`) |
 |---|---|---|
-| Bramka weryfikacyjna grupy DEV (`just docker-dev-mcp-check`, podwójna kontrola ciszy i manifest wejść) | P00 | Przeszła w grupie DEV po remediacji (w końcowym przeglądzie G0) |
-| Izolowany transport `rmcp = "=3.17.1"` za usługą Tower (`McpService`, limit 32/64 KiB na rzeczywistym HTTP, 401/403) | P01 | Przeszedł w grupie DEV po remediacji (w końcowym przeglądzie G0) |
-| Port `Observer`, 8 schematów JSON Schema 2020-12 (`type: "object"`), `ExecutionModeCode`, walidacja semantyczna, `DecimalU64`, budżet 64 KiB | P02 | Przeszedł w grupie DEV po remediacji (w końcowym przeglądzie G0) |
-| Lokalne granty (gniazdo Unix, `O_DIRECTORY`, tri-state PPID, pin `preview_id`) i przypięcie sesji/próby + `fm_get_session` O(1) | P03–P04 | Testy jednostkowe przeszły w grupie DEV po remediacji (w przeglądzie G1; pełny runtime `NOT VERIFIED`) |
-| Odczyty modelu/skryptu/wykonania/solvera/wydajności/diagnostyki/wyników, wpięcie `/v2/mcp`, bramka DEV | P05–P08 | W realizacji (G1 · `NOT VERIFIED`) |
-| Pilotaż O01–O12 z Codex CLI, pomiar opóźnień/narzutu i próba wycofania | P09 | `NOT VERIFIED` |
-| Archiwa, trwałe operacje, edycja, planowanie, wykonanie, kampanie, Python, zdalny ingress | P10–P20 | `OUT OF SCOPE` dla `observer.v1` |
+| Bramka weryfikacyjna grupy DEV (`just docker-dev-mcp-check`, podwójna kontrola ciszy i manifest wejść) | P00 | **PASS** — `32b15cfe0b7b4d9e8097a8335da159bc` (18/18) |
+| Izolowany transport `rmcp = "=3.17.1"` (`McpService`, limit 32/64 KiB na rzeczywistym HTTP, `401`/`403`, opt-in `2025-11-25`/`2025-06-18`) | P01 | **PASS** — `ae9e1f9e773848b29cbe5adaf6da692b` (9/9) |
+| Port `Observer`, 8 schematów JSON Schema 2020-12 (`type: "object"`), `ExecutionModeCode`, walidacja semantyczna, `DecimalU64`, budżet 64 KiB | P02 | **PASS** — `e7355673f5ad474da95a44679f1162a0` (13/13) |
+| Lokalne granty (gniazdo Unix `O_DIRECTORY`, tri-state PPID, pin `preview_id`, `FULLMAG_MCP_WIRE_PROFILE`) | P03 | **PASS** — `2891e17b085d45d29be7898c20f6f3fe` (25/25) |
+| Przypięcie sesji/epoki/rewizji/próby i bezskutkowy `fm_get_session` O(1) (Mandatory Trial #1) | P04 | **PASS** — `1a53c656a7b948c8b8f8c5b53684c5c7` (28/28) |
+| Bezskutkowy odczyt modelu (`fm_get_model`) i metadanych skryptu (`fm_get_script`, Mandatory Trial #2) | P05 | **PASS** — `1f4a86a6df74412f9a3288c425c7a2e3` (3/3) |
+| Rozdział dowodów wykonania (`fm_get_execution`) i statusu solvera (`fm_get_solver_status`, Mandatory Trial #3) | P06 | **PASS** — `e8cdaa62409344ea873d6f18dbc7c8a2` (5/5) |
+| Ograniczone odczyty wydajności, diagnostyki i wyników (`fm_get_performance`, `fm_get_diagnostics`, `fm_get_results`) | P07 | **PASS** — `98e54e6ea99c4a08b0bae810c8b25e3a` (6/6) |
+| Wpięcie `/v2/mcp` poza OpenAPI, `GrantLivenessCheck` po serializacji, współbieżność `2/8`, timeout `2 s`, bramka DEV (Mandatory Trial #4) | P08 | **PASS** — `36554d19744d49fda3e994c54d47a3ca` (17/17; zerowy diff klienta Control Room) |
+| Pilotaż `O01`–`O12` (`7` czysto `LIVE` + `5` `LIVE + unit`), izolowany `codex-cli 0.180.0` (5/5), 1600-wywołaniowy benchmark opóźnień (`2.45–3.40 ms` p95), narzut solvera (`-0.3453%`), inwariancja i rollback `T088` | P09 | **PASS** (techniczna bramka G1) — bramka statyczna `43478a32f9674417b04886c95f2295ad` (7/7) + kwalifikacja na żywo `98dae8a71f5a43eb8a2ab031858ac746` (`O01`–`O12` 12/12, 0 naruszeń krytycznych) |
+| Pozostałe 7/12 odpowiedzi językowych LLM, interaktywne badanie czasu klikania w GUI Control Room, izolowane wywołanie MCP w `agy 1.6.7`, kwalifikacja obliczeń na GPU/FEM przez MCP | P09 / P16 | **`NOT VERIFIED`** (jawna bramka przed inwestycją w G2+, patrz §7–§8 i [Przewodnik operatora MCP](../guides/fullmag-mcp-observer.md)) |
+| Archiwa, trwałe operacje, edycja, planowanie, wykonanie, kampanie, Python, zdalny ingress | P10–P20 | **`OUT OF SCOPE`** dla `observer.v1` |
 
-Testy kontraktu transportu i schematów (G0) nie stanowią kwalifikacji fizyki ani dowodu działania solverów na GPU.
+Testy kontraktu transportu, schematów i pilotażu lokalnego obserwatora FDM CPU (G0–G1) nie stanowią kwalifikacji obliczeń na GPU ani kwalifikacji fizyki czterech realizacji (zakres `P16`).
 
 ---
 
@@ -56,30 +62,33 @@ backend / fullmag-api
 
 - **Przypięty SDK:** `rmcp = { version = "=3.17.1", default-features = false, features = ["server", "transport-streamable-http-server"] }` (`Apache-2.0`, edition `2024`, MSRV `1.88`).
 - **Zgodność z Fullmagiem:** `axum` nie jest zależnością runtime `rmcp`. Adapter `McpService` implementuje `tower_service::Service<http::Request<RequestBody>>` (`Response = http::Response<McpBody>`, `Error = Infallible`) w oparciu o wspólne wersje workspace (`axum 0.7.9`, `tower 0.5.3`, `tower-service 0.3.3`, `http 1.4.1`, `http-body 1.0.1`, `http-body-util 0.1.3`) — bez migracji na Axum 0.8 i bez duplikacji stosu HTTP.
-- **Profil docelowy (`WireProfile::Modern2026` — MCP `2026-07-28`):**
+- **Profil domyślny (`FULLMAG_MCP_WIRE_PROFILE=modern-2026`, `WireProfile::Modern2026` — MCP `2026-07-28`):**
   - pojedynczy obiekt JSON-RPC 2.0 przez `POST /v2/mcp` (`Content-Type: application/json`, `Accept: application/json, text/event-stream`); tablice zbiorcze (JSON-RPC batch) są odrzucane (`400`, `-32600`);
-  - obowiązkowa obsługa bezstanowego `server/discover` (reklamuje wyłącznie `tools` oraz wersje wybranego profilu; bez `prompts`, `resources`, `tasks`, subskrypcji i MCP Apps);
+  - obowiązkowa obsługa bezstanowego `server/discover` (reklamuje wyłącznie `tools` oraz wersje wybranego profilu; bez `prompts`, `resources`, `tasks`, subskrypcji i MCP Apps; zmierzony rozmiar na żywo: `254 B` w `modern-2026` / `293 B` w `dual-legacy-2025`);
   - bezpośrednie wywołania `tools/list` i `tools/call` bez `initialize` i bez nagłówka sesyjnego `Mcp-Session-Id`;
-  - przed wywołaniem usługi (moduł `protocol.rs`) weryfikowane są nagłówki `MCP-Protocol-Version` wraz z obowiązkowym `params._meta["io.modelcontextprotocol/protocolVersion"]`, `Mcp-Method` (zgodny z `method`) oraz `Mcp-Name` (zgodny z `params.name` dla `tools/call` — z obsługą ścisłego kodowania procentowego RFC 3986 — i nieobecny dla metod bez nazwy). Brak, duplikat lub rozbieżność zwraca HTTP `400` + JSON-RPC `-32020` (`HeaderMismatch`) przy zerowej liczbie wywołań portu;
-  - nieobsługiwana wersja protokołu zwraca HTTP `400` + JSON-RPC `-32022` (`UnsupportedProtocolVersion`) z `data: {"requested": "...", "supported": [...]}`; konflikty deklaracji wersji na `initialize` w trybie dualnym zwracają `-32020`;
+  - przed wywołaniem usługi (moduł `protocol.rs`) weryfikowane są nagłówki `MCP-Protocol-Version` wraz z obowiązkowymi polami `params._meta["io.modelcontextprotocol/protocolVersion"]` oraz (wymagane przez `rmcp 3.17.1` w trybie `2026-07-28`) `params._meta["io.modelcontextprotocol/clientCapabilities"]: {}`, nagłówek `Mcp-Method` (zgodny z `method`) oraz `Mcp-Name` (zgodny z `params.name` dla `tools/call` — z obsługą ścisłego kodowania procentowego RFC 3986 — i nieobecny dla metod bez nazwy). Brak, duplikat lub rozbieżność zwraca HTTP `400` + JSON-RPC `-32020` (`HeaderMismatch`) przy zerowej liczbie wywołań portu;
+  - nieobsługiwana wersja protokołu (w tym `initialize` w trybie `modern-2026`) zwraca HTTP `400` + JSON-RPC `-32022` (`UnsupportedProtocolVersion`) z `data: {"requested": "...", "supported": [...]}`; konflikty deklaracji wersji na `initialize` w trybie dualnym zwracają `-32020`;
   - uwierzytelnione żądania inne niż `POST` (w tym `GET`) zwracają HTTP `405 Method Not Allowed` z `Allow: POST`;
   - skompresowane wejście (`Content-Encoding` inny niż brak/`identity`) zwraca HTTP `415 Unsupported Media Type`;
   - żądanie o długości do dokładnie `32 768 B` po dekodowaniu jest akceptowane, a przekraczające `32 KiB` (`32 769 B`+, także strumień bez znanego `Content-Length`) zwraca HTTP `413 Payload Too Large`;
-  - odmowy autoryzacji i zakresu z `ToolService` (`Unauthorized` / `Forbidden`, w tym cofnięcie grantu `ReadError::GrantRevoked`) są mapowane bezpośrednio przez `McpService` na HTTP `401 Unauthorized` (z `WWW-Authenticate`) lub HTTP `403 Forbidden` z zerową ilością danych domenowych;
-  - wszystkie odpowiedzi niosą `Cache-Control: no-store`, bezpośredni JSON (`json_response = true`), `structuredContent` oraz odpowiadający mu tekst JSON w `TextContent` serializowane natywnie przez `rmcp 3.17.1` (`tools/list` jawnie ustawia SEP-2549 `ttlMs: 0` oraz `cacheScope: "private"`), a bufor wyjściowy `McpService` weryfikuje limit `65 536 B` na faktycznym ciele HTTP przed wysłaniem pierwszego bajtu (przekroczenie daje poprawną, ograniczoną odpowiedź `result_too_large`, nigdy urwany JSON);
+  - odmowy autoryzacji i zakresu z `ToolService` (`Unauthorized` / `Forbidden`, w tym cofnięcie grantu `ReadError::GrantRevoked`) oraz ponowna kontrola ważności grantu po serializacji (`GrantLivenessCheck`, uruchamiana przed wysłaniem pierwszego bajtu dla `tools/call`, `tools/list`, `server/discover`, `initialize`, przepełnienia i przekroczenia czasu) zwracają bezpośrednio HTTP `401 Unauthorized` (z `WWW-Authenticate`) lub HTTP `403 Forbidden` z zerową ilością danych domenowych;
+  - `McpService` utrzymuje na czas całego żądania limity współbieżności RAII (`2`/grant i `8`/proces → HTTP `429` z `Retry-After: 1` i czystym zwolnieniem przy anulowaniu) oraz twardy limit czasu `2 s` na żądanie i serializację;
+  - wszystkie odpowiedzi niosą `Cache-Control: no-store`, bezpośredni JSON (`json_response = true`), `structuredContent` oraz odpowiadający mu tekst JSON w `TextContent` serializowane natywnie przez `rmcp 3.17.1` (`tools/list` jawnie ustawia SEP-2549 `ttlMs: 0` oraz `cacheScope: "private"`, zmierzony rozmiar na żywo: `54 102 B` w `p09-live-evidence.json` / `54 089 B` przy krótszym `rpc_id` w Step B; maks. zmierzona odpowiedź narzędzia w P09: `8 725 B`), a bufor wyjściowy `McpService` weryfikuje twardy limit `65 536 B` na faktycznym ciele HTTP przed wysłaniem pierwszego bajtu (przekroczenie daje poprawną, ograniczoną odpowiedź `result_too_large`, nigdy urwany JSON);
   - rozłączenie klienta propaguje `context.ct.cancelled()` i natychmiast przerywa bieżący future odczytu.
-- **Profil kompatybilności (`WireProfile::Dual2026AndLegacy2025` — `2025-11-25`):**
-  - wyłącznie po jawnym włączeniu; dopuszcza `initialize`, `notifications/initialized` oraz żądania `2025-11-25` bez wymogów nagłówkowych ery `2026-07-28`;
-  - błąd uwierzytelnienia ani błąd nagłówków `2026-07-28` nigdy nie uruchamia cichego przejścia na `2025-11-25`.
+- **Profil kompatybilności opt-in (`FULLMAG_MCP_WIRE_PROFILE=dual-legacy-2025`, `WireProfile::Dual2026AndLegacy2025` — `2026-07-28`, `2025-11-25`, `2025-06-18`):**
+  - wyłączony domyślnie; uruchamiany wyłącznie jawnie (np. `--mcp-wire-profile dual-legacy-2025` dla zweryfikowanego `codex-cli 0.180.0`, który wysyła `initialize` z `protocolVersion: "2025-06-18"`); nieznana wartość `FULLMAG_MCP_WIRE_PROFILE` przerywa start fail-closed w `observer.v1`, a w trybie `off` jest ignorowana/nieaktywna;
+  - dopuszcza jawną sekwencję `initialize` → `notifications/initialized` → `tools/list` → `tools/call` dla `2025-11-25` i `2025-06-18` (z rezerwą ramkowania SSE w budżecie `65 536 B`), zachowując 100% kontroli Bearer/Host/Origin/atestacji, `Cache-Control: no-store`, limitów współbieżności/czasu oraz natychmiastowego HTTP `401` po cofnięciu grantu nawet przy aktywnym `Mcp-Session-Id`;
+  - błąd uwierzytelnienia ani błąd nagłówków `2026-07-28` nigdy nie uruchamia cichego przejścia na wersje `2025-*`.
 
 ---
 
 ## 3. Aktywacja, uwierzytelnienie i kanał grantów (P03 / P08)
 
-### 3.1 Tryb aktywacji (`FULLMAG_MCP_PROFILE`)
+### 3.1 Tryb aktywacji (`FULLMAG_MCP_PROFILE`) i profil wire (`FULLMAG_MCP_WIRE_PROFILE`)
 
-- Wartość domyślna: `off`. Trasa `/v2/mcp` zwraca JSON HTTP `404` (`ApiError`, nigdy stronę HTML z Next), gniazdo kontrolne nie istnieje, żadne sekrety MCP nie są tworzone.
+- Wartość domyślna `FULLMAG_MCP_PROFILE`: `off`. Trasa `/v2/mcp` zwraca JSON HTTP `404` (`code: "mcp_disabled"`, `ApiError`, nigdy stronę HTML z Next i bez CORS), gniazdo kontrolne nie istnieje, żadne sekrety MCP nie są tworzone.
 - Jedyną aktywną wartością w v1 jest `observer.v1`. Nieznana wartość, tryb inny niż `ServerDeploymentMode::Local`, brak aktywnego uwierzytelnienia REST lub brak wymaganych skrótów poświadczeń kontrolnego/bramki przerywa aktywację fail-closed.
+- Opcjonalna, niepoufna zmienna `FULLMAG_MCP_WIRE_PROFILE` (przekazywana wyłącznie do usługi `backend`) przyjmuje wartość domyślną `modern-2026` albo jawny opt-in `dual-legacy-2025` (nieznana wartość przerywa start `observer.v1` fail-closed; przy `FULLMAG_MCP_PROFILE=off` zmienna jest usuwana/nieaktywna).
 
 ### 3.2 Rozdział poświadczeń i dostarczanie sekretów bez wycieków
 
@@ -240,31 +249,35 @@ Opcjonalne pola `retry_after_ms` (dla `observation_busy`/`admission_closed`) i `
 
 Cofnięcie grantu w trakcie odczytu (`ReadError::GrantRevoked`) czyści wszystkie kursory tego grantu i kończy żądanie fail-closed (`Unauthorized` / HTTP `401`) z zerową ilością danych.
 
-### 6.3 Limity pilota (kwalifikowane w P09)
+### 6.3 Limity pilota i zmierzone wyniki P09
 
-| Parametr | Limit |
-|---|---|
-| Żądanie HTTP na `/v2/mcp` | `32 KiB` po dekodowaniu (bez kompresji, także dla strumienia bez `Content-Length`, przekroczenie → HTTP `413`) |
-| Odpowiedź wire | `64 KiB` (`65 536 B`) dla całego zserializowanego ciała UTF-8 JSON-RPC wraz z `id`, `resultType`, `structuredContent` i escapowaną kopią `TextContent` (dotyczy również `tools/list`) |
-| Paginacja i skany | Domyślnie `10`, zakres `1..=25` obiektów/wpisów; skan diagnostyki ≤ `100` rekordów; etapy ≤ `25`; referencje wyników ≤ `25`; skalary ≤ `8` |
-| Identyfikatory i kursory | Identyfikator domenowy ≤ `256 B`; stringowe JSON-RPC `id` ≤ `128 B`; kursor ≤ `128` znaków ASCII, TTL `60 s`, maks. `32` na grant (najstarszy wygaszany), powiązany z grantem/narzędziem/zakresem/filtrem/rewizją |
-| Współbieżność i czas | Maks. `2` aktywne RPC/grant i `8`/proces, limit `60` RPC/min/grant (`429` + `Retry-After`), maks. `2 s` na żądanie |
-| Audyt odczytów | Pierścień do `1000` wpisów w pamięci (`request_id`, zanonimizowany `grant_id`, narzędzie, `policy_revision`, wynik, zanonimizowany zakres, czas, bajty); zero sekretów, argumentów, payloadów i nazw prywatnych |
+| Parametr | Limit kontraktowy | Wynik kwalifikacji na żywo P09 (commit `2cd12eb78f`) |
+|---|---|---|
+| Żądanie HTTP na `/v2/mcp` | `32 KiB` po dekodowaniu (bez kompresji, także strumień bez `Content-Length` → HTTP `413`) | Zweryfikowane (`32 768 B` OK / `32 769 B` → `413`) |
+| Odpowiedź wire | `64 KiB` (`65 536 B`) dla całego zserializowanego ciała UTF-8 JSON-RPC z `id`, `resultType`, `structuredContent` i escapowaną kopią `TextContent` (dotyczy również `tools/list`) | `tools/list`: `54 102 B` w `p09-live-evidence.json` (`54 089 B` przy krótszym `rpc_id` w Step B); maks. narzędzie: `8 725 B` (`fm_get_session`) — 0 przekroczeń na 1600 RPC |
+| Paginacja i skany | Domyślnie `10`, zakres `1..=25` obiektów/wpisów; skan diagnostyki ≤ `100` rekordów; etapy ≤ `25`; referencje wyników ≤ `25`; skalary ≤ `8` | Zweryfikowane w `P05`–`P09` |
+| Identyfikatory i kursory | Identyfikator domenowy ≤ `256 B`; stringowe JSON-RPC `id` ≤ `128 B`; kursor ≤ `128` znaków ASCII, TTL `60 s`, maks. `32` na grant (najstarszy wygaszany), powiązany z grantem/narzędziem/zakresem/filtrem/rewizją | Zweryfikowane w `P02`/`P05`/`P08` (w tym natychmiastowe czyszczenie obu magazynów kursorów przy `revoke`) |
+| Współbieżność, limit i czas | Maks. `2` aktywne RPC/grant i `8`/proces, limit `60` RPC/min/grant (`429` + `Retry-After`), maks. `2 s` na żądanie | Opóźnienie 1600 RPC: p95 `2.447–2.701 ms` (`c=1`) i `2.905–3.396 ms` (`c=2`) vs cel `≤ 250 ms`; przeciążenie `429` (`Retry-After: 1` i `60`) **PASS**; 5-parowy narzut aktywnego solvera (`1 RPC/s`): `-0.3453%` vs cel `≤ 2.0%` |
+| Audyt odczytów | Pierścień do `1000` wpisów w pamięci (`request_id`, zanonimizowany `grant_id`, narzędzie, `policy_revision`, wynik, zanonimizowany zakres, czas, bajty); zero sekretów, argumentów, payloadów i nazw prywatnych | Zweryfikowane (`0` wycieków sekretów w `P03`/`P08`/`P09`) |
 
 ---
 
-## 7. Uczciwość naukowa i ograniczenia `observer.v1`
+## 7. Uczciwość naukowa, zastrzeżenia klientów i ograniczenia `observer.v1`
 
 - **Cztery realizacje rozdzielone:** FDM CPU, FDM GPU, FEM CPU i FEM GPU nigdy nie są łączone. Wymuszone GPU nie może zostać zastąpione CPU; wartość `auto` oraz ewentualne nadpisanie launchera pozostają jawne.
-- **Brak dowodu wykonania = `executed: null`:** start workera, status `running`, wykrycie urządzenia lub rozstrzygnięcie planera nie upoważniają do deklaracji wykonania obliczeń na GPU.
-- **Limit ≠ zbieżność:** etap ukończony przez `max_steps` zawsze raportuje `converged: false`. Pola `max_torque_Apm`, `max_torque_T` i `max_rhs_norm_per_s` mają rozłączne nazwy i sztywne jednostki SI.
-- **Ograniczenia v1:** wyłącznie lokalny profil Docker DEV jednej wybranej grupy; wyłącznie jedna przypięta żywa sesja w pamięci (restart API unieważnia granty); brak porównywania archiwów, brak odczytu/eksportu kodu Python i plików STL/Zarr/FMDS, brak mutacji modelu i brak uruchamiania/zatrzymywania obliczeń; brak transportu stdio, MCP Tasks oraz zdalnego OAuth 2.1/TLS.
+- **Brak dowodu wykonania = `executed: null`:** start workera, status `running`, wykrycie urządzenia lub rozstrzygnięcie planera nie upoważniają do deklaracji wykonania obliczeń na GPU (potwierdzone w `P06` i na żywo w `O06` również przez `codex-cli 0.180.0`).
+- **Limit ≠ zbieżność:** etap ukończony przez `max_steps` zawsze raportuje `converged: false` (potwierdzone w `P06` i na żywo w `O08`). Pola `max_torque_Apm`, `max_torque_T` i `max_rhs_norm_per_s` mają rozłączne nazwy i sztywne jednostki SI.
+- **Zastrzeżenia klientów lokalnych i jawne `NOT VERIFIED`:**
+  - `codex-cli 0.180.0` wymaga jawnego opt-in `FULLMAG_MCP_WIRE_PROFILE=dual-legacy-2025` (`2025-06-18`) oraz `shell_environment_policy.exclude = ["FULLMAG_MCP_*"]` (aby narzędzie powłoki agenta nie dziedziczyło tokenu Bearer; szczegóły w [Przewodniku operatora MCP](../guides/fullmag-mcp-observer.md)).
+  - `agy 1.6.7` odrzuca `"mcpServers"` w `--settings` i zapisuje konfigurację MCP w trwałym `~/.gemini/config/mcp_config.json` (`agy mcp add --header` ujawnia token w argv i na dysku) — izolowane wywołanie MCP w `agy 1.6.7` pozostaje `NOT VERIFIED`.
+  - W zestawie `O01`–`O12` dokładnie `7` przypadków zweryfikowano czysto `LIVE` (`O01, O02, O04, O06, O08, O09, O12`), a `5` hybrydowo `LIVE + unit` (`O03, O05, O07, O10, O11`). Pozostałe 7/12 odpowiedzi językowych LLM, interaktywne badanie czasu klikania operatora w GUI Control Room oraz kwalifikacja obliczeń GPU/FEM przez MCP pozostają `NOT VERIFIED` przed jakąkolwiek inwestycją w G2+ (`P10`–`P20`).
+- **Ograniczenia v1:** wyłącznie lokalny profil Docker DEV jednej wybranej grupy; wyłącznie jedna przypięta żywa sesja w pamięci (restart API unieważnia granty); brak porównywania archiwów, brak odczytu/eksportu kodu Python i plików STL/Zarr/FMDS, brak mutacji modelu i brak uruchamiania/zatrzymywania obliczeń; brak transportu stdio, MCP Tasks oraz zdalnego OAuth 2.1/TLS; w Docker DEV zaakceptowany profiler solvera jest dostępny wyłącznie dla linii `strict double` natywnego FEM.
 
 ---
 
 ## 8. Mapa rozszerzeń `P10–P20` (`OUT OF SCOPE` dla `observer.v1`)
 
-Port `fullmag-application::agent_control` i adapter `fullmag-api::agent_control` przewidują bezinwazyjne dodawanie siostrzanych modułów w kolejnych, odrębnie odbieranych bramkach:
+Port `fullmag-application::agent_control` i adapter `fullmag-api::agent_control` przewidują bezinwazyjne dodawanie siostrzanych modułów w kolejnych, odrębnie odbieranych bramkach (osobne `ArchiveRef` dla `archive.v1`, osobny port komend i trwały magazyn operacji bez zmiany `Observer` ani `LiveRef`):
 
 | Bramka | Etapy | Zakres (poza `observer.v1`) |
 |---|---|---|
@@ -275,4 +288,4 @@ Port `fullmag-application::agent_control` i adapter `fullmag-api::agent_control`
 | G6 · serie | P18 | Deterministyczne i adaptacyjne kampanie Study z sumarycznym budżetem; PCSS wyłącznie przez uwierzytelniony MicroLab |
 | Opcjonalne | P19–P20 | Izolowany kompilator Pythona/import zasobów (P19); cienki proxy stdio, współpraca z widokiem, MCP Tasks, zdalny ingress OAuth 2.1/TLS, wbudowany Fullmag Assistant (P20) |
 
-Przejście poza G1 wymaga spełnienia progów odbioru i przydatności P09 (O01–O12, opóźnienie p95 ≤ 250 ms, spadek mediany przepustowości solvera ≤ 2%, skrócenie mediany czasu diagnozy ≥ 25% przy ≥ 10/12 poprawnych odpowiedziach i zerowej liczbie naruszeń krytycznych).
+Techniczna bramka G1 (strukturalna i wydajnościowa) została spełniona w P09 (`O01`–`O12` 12/12 przy zerowej liczbie naruszeń krytycznych, 5/5 odpowiedzi na żywo `codex-cli 0.180.0`, p95 `2.45–3.40 ms` ≤ `250 ms`, narzut aktywnego solvera `-0.3453%` ≤ `2.0%`, pełny rollback `T088`). Przejście poza G1 (`P10`–`P20`) wymaga oddzielnej decyzji inwestycyjnej po domknięciu pozostałych 7/12 odpowiedzi językowych (próg `≥ 10/12`) oraz interaktywnego badania użyteczności operatora w GUI Control Room (próg skrócenia mediany czasu diagnozy `≥ 25%`, obecnie `NOT VERIFIED`). Pełne zestawienie pomiarów i procedur znajduje się w [Przewodniku operatora MCP](../guides/fullmag-mcp-observer.md).
