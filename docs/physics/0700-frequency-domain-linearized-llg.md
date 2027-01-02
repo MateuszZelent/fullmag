@@ -484,6 +484,15 @@ so pass `rtol=1e-10` or leave the call out when the study has a driven
 response. The solver diagnostics report the applied values as
 `solver_relative_tolerance` and `demag_solver_relative_tolerance`.
 
+The same default policy allows `2000` inner iterations per Poisson solve,
+reported as `demag_solver_max_iterations`. `FULLMAG_FMR_DEMAG_MAX_ITERATIONS`
+overrides it. The general limit of `500` is too low for `1e-10` on a fine
+periodic airbox mesh, where a rejected warm start and its cold retry share one
+limit. A solve that reaches the limit fails with an error and returns no
+spectrum. Whether `2000` is enough for every production mesh is not yet
+measured. An authored `study.fem_demag_solver(...)` policy keeps its own limit,
+which is `500` unless `max_iterations` is set.
+
 For long production GMRES runs, Fullmag applies the v5 stagnation guard:
 
 ```text

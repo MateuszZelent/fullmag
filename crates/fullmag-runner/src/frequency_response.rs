@@ -1237,10 +1237,17 @@ fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
 #[cfg(any(feature = "fem-native", test))]
 const FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL: f64 = 1.0e-10;
 
+/// Inner Poisson iteration limit when the study does not author a demag policy.
+/// A rejected warm start and its cold retry share this limit, so a fine
+/// periodic mesh needs more than the 500 iterations of the general policy.
+#[cfg(any(feature = "fem-native", test))]
+const FREQUENCY_RESPONSE_DEFAULT_DEMAG_MAX_ITERATIONS: u32 = 2000;
+
 #[cfg(any(feature = "fem-native", test))]
 fn default_frequency_response_demag_solver_policy() -> fullmag_ir::FemLinearSolverPolicy {
     fullmag_ir::FemLinearSolverPolicy {
         rtol: FREQUENCY_RESPONSE_DEFAULT_DEMAG_RTOL,
+        max_iterations: FREQUENCY_RESPONSE_DEFAULT_DEMAG_MAX_ITERATIONS,
         ..Default::default()
     }
 }
@@ -8051,12 +8058,13 @@ mod tests {
         assert_eq!(policy.solver, "CG");
         assert_eq!(policy.preconditioner, "AMG");
         assert_eq!(policy.rtol, 1.0e-10);
-        assert_eq!(policy.max_iterations, 500);
+        assert_eq!(policy.max_iterations, 2000);
 
-        // The diagnostics must name the tolerance of this backend.
+        // The diagnostics must name the tolerance and limit of this backend.
         let mut reported = serde_json::json!({"demag_operator_mode": "test"});
         assert!(super::patch_demag_solver_policy_fields(&mut reported, &policy));
         assert_eq!(reported["demag_solver_relative_tolerance"], 1.0e-10);
+        assert_eq!(reported["demag_solver_max_iterations"], 2000);
         assert_eq!(
             reported["frequency_response_demag_solver_policy_effective"]["relative_tolerance"],
             1.0e-10
