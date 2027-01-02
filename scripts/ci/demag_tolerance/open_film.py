@@ -14,7 +14,7 @@ study.engine("fem")
 study.device("cpu", precision="double")
 study.universe(mode="manual", size=(600 * NM, 600 * NM, 300 * NM), center=(0.0, 0.0, 0.0),
                padding=(0.0, 0.0, 0.0))
-study.universe.mesh(minimum_element_size=min(8 * NM, HMAX), maximum_element_size=60 * NM,
+study.universe.mesh(minimum_element_size=float(os.environ.get("MEASURE_AIR_HMIN_NM", "8")) * NM, maximum_element_size=60 * NM,
                     growth_rate=1.5, grading="linear")
 body = study.geometry(fm.Box(size=(200 * NM, 200 * NM, 10 * NM), name="body"), name="body")
 body.Ms = 800e3

@@ -290,10 +290,15 @@
      "alpha": 0.02,
      "relax_only": true,
      "env": {
-      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5",
-      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2.5",
-      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5",
-      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "30",
+      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_FILM_INTERFACE_MAX_ELEMENT_SIZE_NM": "3.5",
+      "FULLMAG_FMR_FILM_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_HOLE_TRANSITION_MAX_ELEMENT_SIZE_NM": "4.2",
+      "FULLMAG_FMR_HOLE_EDGE_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
       "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
       "FULLMAG_FMR_RELAX_TOL": "500"
@@ -314,10 +319,15 @@
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
-      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5",
-      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2.5",
-      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5",
-      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "30",
+      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_FILM_INTERFACE_MAX_ELEMENT_SIZE_NM": "3.5",
+      "FULLMAG_FMR_FILM_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_HOLE_TRANSITION_MAX_ELEMENT_SIZE_NM": "4.2",
+      "FULLMAG_FMR_HOLE_EDGE_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
      },
      "replace": [
@@ -334,6 +344,36 @@
     }
    ]
   },
+  "open8-probe": {
+   "budget_s": 12000,
+   "case_timeout_s": 5400,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "relax_only": true,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "8",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": []
+    },
+    {
+     "name": "a1e-3_8.4",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "8",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.4"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    }
+   ]
+  },
   "open6-probe": {
    "budget_s": 12000,
    "case_timeout_s": 5400,
@@ -345,6 +385,7 @@
      "relax_only": true,
      "env": {
       "MEASURE_FILM_HMAX_NM": "6",
+      "MEASURE_AIR_HMIN_NM": "10",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
       "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
       "FULLMAG_FMR_RELAX_TOL": "500"
@@ -357,6 +398,7 @@
      "alpha": 0.001,
      "env": {
       "MEASURE_FILM_HMAX_NM": "6",
+      "MEASURE_AIR_HMIN_NM": "10",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "8.4"
      },
      "replace": [],

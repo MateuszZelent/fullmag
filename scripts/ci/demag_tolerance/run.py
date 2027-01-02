@@ -37,6 +37,8 @@ def script_text(case, equilibrium=None):
     if case.get("relax_only"):
         text = text.split("study.stages.add_frequency_response(")[0].replace(
             'study.save_response("susceptibility_tensor")\n', "")
+        # A single-stage study without outputs stores no state, so add a second stage.
+        text += 'study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=50, tolA=RELAX_TOL)\n'
     if equilibrium is not None:
         if text.count(SOURCE_LINE) != 1:
             raise ValueError("Expected one equilibrium source line")
@@ -45,11 +47,11 @@ def script_text(case, equilibrium=None):
 
 
 def shared_equilibrium(output, source):
-    """Final state of the last converged relaxation stage of an earlier case."""
+    """Final state of the first relaxation stage of an earlier case."""
     states = sorted((output / source / "study.zarr/stages").glob("*relax*/m_final.json"))
     if not states:
         raise ValueError(f"Case {source} left no relaxed state")
-    return states[-1]
+    return states[0]
 
 
 def quantile(values, q):
