@@ -2,9 +2,9 @@
  "bundle_run": "53215825910",
  "bundle_commit": "0246bb753e2a4fe95c89abd1cd5cab21304c8838",
  "plans": {
-  "fast-locate": {
-   "budget_s": 7000,
-   "case_timeout_s": 3000,
+  "fast-0": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
    "cases": [
     {
      "name": "relax",
@@ -29,12 +29,33 @@
      ]
     },
     {
-     "name": "a1e-3_2.37",
+     "name": "a0.001_f2.4035_o6_i8",
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
       "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.37"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f2.4035_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035"
      },
      "replace": [
       [
@@ -49,9 +70,553 @@
      "equilibrium_from": "relax"
     },
     {
-     "name": "a1e-3_2.4",
+     "name": "a0.001_f2.4035_o6_def_repeat",
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f2.4035_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.4035_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.4035_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4035",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.001_f2.389_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f2.389_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f2.389_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f2.389_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.389_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.389_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.389",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "fast-1": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "outer": 0.1,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ]
+    },
+    {
+     "name": "a0.001_f2.418_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f2.418_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f2.418_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f2.418_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.418_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f2.418_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.418",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.001_f4.0_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f4.0_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f4.0_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f4.0_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f4.0_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f4.0_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "fast-2": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "outer": 0.1,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ]
+    },
+    {
+     "name": "a0.02_f2.4_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f2.4_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
      "env": {
       "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
@@ -69,12 +634,12 @@
      "equilibrium_from": "relax"
     },
     {
-     "name": "a1e-3_2.43",
+     "name": "a0.02_f2.4_o6_def_repeat",
      "example": "examples/fem_frequency_response_smoke.py",
-     "alpha": 0.001,
+     "alpha": 0.02,
      "env": {
       "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.43"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
      },
      "replace": [
       [
@@ -87,12 +652,487 @@
       ]
      ],
      "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f2.4_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.4_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.4_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.02_f2.1_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f2.1_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f2.1_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f2.1_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.1_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.1_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.1",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
     }
    ]
   },
-  "open-locate": {
-   "budget_s": 7000,
-   "case_timeout_s": 3000,
+  "fast-3": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "outer": 0.1,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ]
+    },
+    {
+     "name": "a0.02_f2.7_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f2.7_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f2.7_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f2.7_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.7_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f2.7_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.7",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.02_f4.0_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f4.0_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f4.0_o6_def_repeat",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f4.0_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f4.0_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f4.0_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FAST_RUNTIME_MESH": "1",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "4.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "open-0": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
    "cases": [
     {
      "name": "relax",
@@ -108,71 +1148,658 @@
      "replace": []
     },
     {
-     "name": "a1e-3_8.32",
+     "name": "a0.001_f8.305_o6_i8",
      "example": "scripts/ci/demag_tolerance/open_film.py",
      "alpha": 0.001,
      "env": {
       "MEASURE_FILM_HMAX_NM": "12",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.32"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f8.305_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305"
      },
      "replace": [],
      "equilibrium_from": "relax"
     },
     {
-     "name": "a1e-3_8.37",
+     "name": "a0.001_f8.305_o6_def_repeat",
      "example": "scripts/ci/demag_tolerance/open_film.py",
      "alpha": 0.001,
      "env": {
       "MEASURE_FILM_HMAX_NM": "12",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.37"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305"
      },
      "replace": [],
      "equilibrium_from": "relax"
     },
     {
-     "name": "a1e-3_8.42",
+     "name": "a0.001_f8.305_o6_i12_lim500",
      "example": "scripts/ci/demag_tolerance/open_film.py",
      "alpha": 0.001,
      "env": {
       "MEASURE_FILM_HMAX_NM": "12",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.42"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.305_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.305_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.305",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.001_f8.2895_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f8.2895_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895"
      },
      "replace": [],
      "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f8.2895_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f8.2895_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.2895_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.2895_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.2895",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
     }
    ]
   },
-  "example-2.2": {
-   "budget_s": 15000,
-   "case_timeout_s": 10800,
+  "open-1": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
    "cases": [
     {
      "name": "relax",
-     "example": "examples/fem_frequency_response_smoke.py",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
      "alpha": 0.02,
      "outer": 0.1,
      "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
       "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
       "FULLMAG_FMR_RELAX_TOL": "500"
      },
-     "replace": [
-      [
-       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
-       ""
-      ],
-      [
-       "study.save(\"m\", every=10e-12)\n",
-       ""
-      ]
-     ]
+     "replace": []
     },
     {
-     "name": "a1e-3_2.2",
-     "example": "examples/fem_frequency_response_smoke.py",
+     "name": "a0.001_f8.3205_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
      "alpha": 0.001,
      "env": {
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.2"
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f8.3205_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f8.3205_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f8.3205_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.3205_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f8.3205_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3205",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.001_f10.0_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.001_f10.0_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f10.0_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.001_f10.0_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f10.0_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.001_f10.0_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.001,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "open-2": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "outer": 0.1,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": []
+    },
+    {
+     "name": "a0.02_f8.3_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f8.3_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.3_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.3_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.3_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.3_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.3",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.02_f8.0_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f8.0_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.0_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.0_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.0_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.0_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "open-3": {
+   "budget_s": 20000,
+   "case_timeout_s": 4000,
+   "cases": [
+    {
+     "name": "relax",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "outer": 0.1,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
+      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
+      "FULLMAG_FMR_RELAX_TOL": "500"
+     },
+     "replace": []
+    },
+    {
+     "name": "a0.02_f8.6_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f8.6_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.6_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f8.6_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.6_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f8.6_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.6",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    },
+    {
+     "name": "a0.02_f10.0_o6_i8",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-08
+    },
+    {
+     "name": "a0.02_f10.0_o6_def",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f10.0_o6_def_repeat",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax"
+    },
+    {
+     "name": "a0.02_f10.0_o6_i12_lim500",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f10.0_o6_i12_lim2000",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12
+    },
+    {
+     "name": "a0.02_f10.0_ref_o8_i12",
+     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "alpha": 0.02,
+     "env": {
+      "MEASURE_FILM_HMAX_NM": "12",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "10.0",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [],
+     "equilibrium_from": "relax",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ]
+  },
+  "example-a02-i8": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
+   "cases": [
+    {
+     "name": "a0.02_f2.4_o6_i8",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
      },
      "replace": [
       [
@@ -184,23 +1811,27 @@
        ""
       ]
      ],
-     "equilibrium_from": "relax"
+     "equilibrium_from": "stored",
+     "inner": 1e-08
     }
-   ]
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
   },
-  "example-2.4": {
-   "budget_s": 15000,
-   "case_timeout_s": 10800,
+  "example-a02-def": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
    "cases": [
     {
-     "name": "relax",
+     "name": "a0.02_f2.4_o6_def",
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.02,
-     "outer": 0.1,
      "env": {
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
-      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
-      "FULLMAG_FMR_RELAX_TOL": "500"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
      },
      "replace": [
       [
@@ -211,10 +1842,141 @@
        "study.save(\"m\", every=10e-12)\n",
        ""
       ]
-     ]
+     ],
+     "equilibrium_from": "stored"
+    }
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
+  },
+  "example-a02-i12": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
+   "cases": [
+    {
+     "name": "a0.02_f2.4_o6_i12_lim500",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored",
+     "inner": 1e-12
     },
     {
-     "name": "a1e-3_2.4",
+     "name": "a0.02_f2.4_o6_i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored",
+     "inner": 1e-12
+    }
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
+  },
+  "example-a02-ref": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
+   "cases": [
+    {
+     "name": "a0.02_f2.4_ref_o8_i12",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.02,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored",
+     "inner": 1e-12,
+     "outer": 1e-08
+    }
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
+  },
+  "example-a001-2.3-def": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
+   "cases": [
+    {
+     "name": "a0.001_f2.3_o6_def",
+     "example": "examples/fem_frequency_response_smoke.py",
+     "alpha": 0.001,
+     "env": {
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.3"
+     },
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored"
+    }
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
+  },
+  "example-a001-2.4-def": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
+   "cases": [
+    {
+     "name": "a0.001_f2.4_o6_def",
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
@@ -230,41 +1992,26 @@
        ""
       ]
      ],
-     "equilibrium_from": "relax"
+     "equilibrium_from": "stored"
     }
-   ]
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
   },
-  "example-2.6": {
-   "budget_s": 15000,
-   "case_timeout_s": 10800,
+  "example-a001-2.5-def": {
+   "budget_s": 20300,
+   "case_timeout_s": 20000,
    "cases": [
     {
-     "name": "relax",
-     "example": "examples/fem_frequency_response_smoke.py",
-     "alpha": 0.02,
-     "outer": 0.1,
-     "env": {
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
-      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
-      "FULLMAG_FMR_RELAX_TOL": "500"
-     },
-     "replace": [
-      [
-       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
-       ""
-      ],
-      [
-       "study.save(\"m\", every=10e-12)\n",
-       ""
-      ]
-     ]
-    },
-    {
-     "name": "a1e-3_2.6",
+     "name": "a0.001_f2.5_o6_def",
      "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.6"
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.5"
      },
      "replace": [
       [
@@ -276,19 +2023,24 @@
        ""
       ]
      ],
-     "equilibrium_from": "relax"
+     "equilibrium_from": "stored"
     }
-   ]
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-example-2.4",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "7d918aaef3a5c737cb53575dfaa88a4b2ef6066750ba5766118072b1498d74cc"
+   }
   },
-  "fine-probe": {
-   "budget_s": 12000,
-   "case_timeout_s": 5400,
+  "fine-limit": {
+   "budget_s": 20300,
+   "case_timeout_s": 5000,
    "cases": [
     {
-     "name": "relax",
+     "name": "i8_lim500",
      "example": "examples/fem_frequency_response_smoke.py",
-     "alpha": 0.02,
-     "outer": 0.1,
+     "alpha": 0.001,
      "env": {
       "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
       "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
@@ -299,35 +2051,6 @@
       "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
       "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
       "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
-      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
-      "FULLMAG_FMR_RELAX_TOL": "1000"
-     },
-     "replace": [
-      [
-       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
-       ""
-      ],
-      [
-       "study.save(\"m\", every=10e-12)\n",
-       ""
-      ]
-     ]
-    },
-    {
-     "name": "a1e-3_2.4",
-     "example": "examples/fem_frequency_response_smoke.py",
-     "alpha": 0.001,
-     "env": {
-      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
-      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
-      "FULLMAG_FMR_FILM_INTERFACE_MAX_ELEMENT_SIZE_NM": "3.5",
-      "FULLMAG_FMR_FILM_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
-      "FULLMAG_FMR_HOLE_TRANSITION_MAX_ELEMENT_SIZE_NM": "4.2",
-      "FULLMAG_FMR_HOLE_EDGE_MIN_ELEMENT_SIZE_NM": "2",
-      "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
-      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
-      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
       "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4"
      },
      "replace": [
@@ -340,70 +2063,75 @@
        ""
       ]
      ],
-     "equilibrium_from": "relax"
-    }
-   ]
-  },
-  "open8-probe": {
-   "budget_s": 12000,
-   "case_timeout_s": 5400,
-   "cases": [
-    {
-     "name": "relax",
-     "example": "scripts/ci/demag_tolerance/open_film.py",
-     "alpha": 0.02,
-     "outer": 0.1,
-     "env": {
-      "MEASURE_FILM_HMAX_NM": "8",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "3",
-      "FULLMAG_FMR_RELAX_MAX_STEPS": "600",
-      "FULLMAG_FMR_RELAX_TOL": "500"
-     },
-     "replace": []
+     "equilibrium_from": "stored",
+     "inner": 1e-08
     },
     {
-     "name": "a1e-3_8.4",
-     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "name": "def_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
-      "MEASURE_FILM_HMAX_NM": "8",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.4"
+      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_FILM_INTERFACE_MAX_ELEMENT_SIZE_NM": "3.5",
+      "FULLMAG_FMR_FILM_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_HOLE_TRANSITION_MAX_ELEMENT_SIZE_NM": "4.2",
+      "FULLMAG_FMR_HOLE_EDGE_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
      },
-     "replace": [],
-     "equilibrium_from": "relax"
-    }
-   ]
-  },
-  "open6-probe": {
-   "budget_s": 12000,
-   "case_timeout_s": 3600,
-   "cases": [
-    {
-     "name": "uniform_limit_default",
-     "example": "scripts/ci/demag_tolerance/open_film.py",
-     "alpha": 0.001,
-     "env": {
-      "MEASURE_FILM_HMAX_NM": "6",
-      "MEASURE_AIR_HMIN_NM": "10",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.4",
-      "FULLMAG_FMR_EQUILIBRIUM_SOURCE": "provided"
-     },
-     "replace": []
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored"
     },
     {
-     "name": "uniform_limit_5000",
-     "example": "scripts/ci/demag_tolerance/open_film.py",
+     "name": "i12_lim2000",
+     "example": "examples/fem_frequency_response_smoke.py",
      "alpha": 0.001,
      "env": {
-      "MEASURE_FILM_HMAX_NM": "6",
-      "MEASURE_AIR_HMIN_NM": "10",
-      "FULLMAG_FMR_FREQUENCIES_GHZ": "8.4",
-      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "5000",
-      "FULLMAG_FMR_EQUILIBRIUM_SOURCE": "provided"
+      "FULLMAG_FMR_FILM_MAX_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_FILM_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_FILM_INTERFACE_MAX_ELEMENT_SIZE_NM": "3.5",
+      "FULLMAG_FMR_FILM_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_HOLE_TRANSITION_MAX_ELEMENT_SIZE_NM": "4.2",
+      "FULLMAG_FMR_HOLE_EDGE_MIN_ELEMENT_SIZE_NM": "2",
+      "FULLMAG_FMR_HOLE_EDGE_MAX_ELEMENT_SIZE_NM": "2.8",
+      "FULLMAG_FMR_AIRBOX_MIN_ELEMENT_SIZE_NM": "5.5",
+      "FULLMAG_FMR_AIRBOX_MAX_ELEMENT_SIZE_NM": "40",
+      "FULLMAG_FMR_FREQUENCIES_GHZ": "2.4",
+      "FULLMAG_FMR_DEMAG_MAX_ITERATIONS": "2000"
      },
-     "replace": []
+     "replace": [
+      [
+       "study.tableautosave(1e-12, quantities=[\"time\", \"step\", \"mx\", \"my\", \"mz\", \"E_total\"])\n",
+       ""
+      ],
+      [
+       "study.save(\"m\", every=10e-12)\n",
+       ""
+      ]
+     ],
+     "equilibrium_from": "stored",
+     "inner": 1e-12
     }
-   ]
+   ],
+   "stored_equilibrium": {
+    "run": "53240690725",
+    "artifact": "demag-measure-fine-probe",
+    "member": "runs/relax/study.zarr/stages/stage_00_flat_relax/m_final.json",
+    "sha256": "b034082b90307b5f1b0d949f074ee7150e1716033a0a351e8857cd61e30d5c5a"
+   }
   }
  }
 }

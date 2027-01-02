@@ -43,6 +43,8 @@ def script_text(case, equilibrium=None):
 
 def shared_equilibrium(output, source):
     """Final state of the first relaxation stage of an earlier case."""
+    if source == "stored":
+        return output.parent / "stored/m_final.json"
     states = sorted((output / source / "study.zarr/stages").glob("*relax*/m_final.json"))
     if not states:
         raise ValueError(f"Case {source} left no relaxed state")

@@ -46,6 +46,7 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
+      max-parallel: 10
       matrix:
         plan: ${{ fromJSON(needs.plan.outputs.plans) }}
     steps:
@@ -56,6 +57,16 @@ jobs:
           path: /tmp/evidence
           run-id: ${{ needs.plan.outputs.bundle_run || github.run_id }}
           github-token: ${{ github.token }}
+      - name: Reuse a stored relaxed state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -c --arg p '${{ matrix.plan }}' '.plans[$p].stored_equilibrium // empty' scripts/ci/demag_tolerance/matrix.json > /tmp/stored.json
+          [ -s /tmp/stored.json ] || exit 0
+          mkdir -p /tmp/stored /tmp/out/stored
+          gh run download "$(jq -r .run /tmp/stored.json)" -n "$(jq -r .artifact /tmp/stored.json)" -D /tmp/stored
+          tar -xzOf /tmp/stored/logs.tar.gz "$(jq -r .member /tmp/stored.json)" > /tmp/out/stored/m_final.json
+          echo "$(jq -r .sha256 /tmp/stored.json)  /tmp/out/stored/m_final.json" | sha256sum -c
       - name: Measure
         run: |
           mkdir -p /tmp/bundle /tmp/out && tar -C /tmp/bundle -xzf /tmp/evidence/bundle.tar.gz
