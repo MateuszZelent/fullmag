@@ -1707,6 +1707,7 @@ fn restore_retained_accepted_scalar_history(
         return;
     }
     snapshot.scalar_rows = history.rows;
+    snapshot.sync_physical_scalar_cache();
     snapshot.latest_scalar_source = Some(history.source);
 }
 

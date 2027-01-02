@@ -372,6 +372,15 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             }
         }
         let scalar_revision = value.scalar_rows.len() as u64;
+        let physical_scalar_cache = Some(crate::types::PhysicalScalarAvailabilityCache {
+            observed_len: value.scalar_rows.len(),
+            observed_revision: scalar_revision,
+            physical_count: value
+                .scalar_rows
+                .iter()
+                .filter(|row| row.is_physical_observation())
+                .count(),
+        });
         let accepted_terminal_field_generation = value.accepted_terminal_field_generation;
         let mut terminal_field_generations = value.terminal_field_generations;
         if let Some(generation) = accepted_terminal_field_generation.as_ref() {
@@ -396,6 +405,7 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             simulation_preparation: None,
             scene_document: value.scene_document,
             scalar_rows: value.scalar_rows,
+            physical_scalar_cache,
             latest_scalar_source: None,
             engine_log: value.engine_log,
             solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),

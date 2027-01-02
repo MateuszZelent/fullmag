@@ -77,7 +77,7 @@ async fn make_snapshot(
     snap.live_state = None;
     snap.stage_execution = None;
     snap.latest_scalar_source = None;
-    snap.scalar_rows.clear();
+    snap.clear_scalar_rows_with_cache();
     snap.engine_log.clear();
     snap.solver_profile = Default::default();
     snap.state_version = 10;
@@ -461,7 +461,7 @@ async fn stale_after_await() {
         active_live_identity: Some(AcceptedLiveScalarIdentity {
             run_id: "run-1".to_string(),
             task_id: "task-1".to_string(),
-            step_id: "stage-000".to_string(),
+            step_id: "relax-1".to_string(),
             case_id: "case-0".to_string(),
             attempt_id: "att-1".to_string(),
             ownership_epoch: 3,
@@ -566,6 +566,17 @@ async fn stale_after_await() {
     );
 
     // 4. Mid-read attempt_id / ownership_epoch change -> AttemptChanged.
+    // Restore active_stage_index back to 0 ("relax-1") so step_id matches active stage.
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        guard
+            .as_mut()
+            .unwrap()
+            .stage_execution
+            .as_mut()
+            .unwrap()
+            .active_stage_index = Some(0);
+    }
     let bound = resolve_bound(&state, &grants, &read_ctx, Some(&ref_s3))
         .await
         .expect("resolve before attempt change");
@@ -666,20 +677,71 @@ async fn stale_after_await() {
         Err(ReadError::RevisionConflict)
     );
 
-    // 7. Mid-read grant revocation AND expired/inactive grant -> GrantRevoked (fail-closed 401).
-    grants.revoke(&read_ctx.grant_id).expect("revoke grant");
-    assert_eq!(
-        bound.revalidate(&RevisionSet::for_session_only()).await,
-        Err(ReadError::GrantRevoked)
-    );
-    assert_eq!(
-        bound
-            .with_snapshot(&RevisionSet::for_session_only(), |s| Ok(s.state_version))
-            .await,
-        Err(ReadError::GrantRevoked)
-    );
+    // 7. P04-T: Real async Barrier mid-await grant revocation AND mid-await expiration -> GrantRevoked!
+    {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let grants_rev = grants.clone();
+        let gid_rev = read_ctx.grant_id.clone();
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let revoker = tokio::spawn(async move {
+            entered_c.wait().await;
+            grants_rev.revoke(&gid_rev).expect("revoke grant mid-await");
+            release_c.wait().await;
+        });
 
-    // Expired grant also maps to GrantRevoked (never downgrades to 200 ScopeStale).
+        entered.wait().await;
+        release.wait().await;
+        revoker.await.expect("revoker completed");
+
+        assert_eq!(
+            bound.revalidate(&RevisionSet::for_session_only()).await,
+            Err(ReadError::GrantRevoked)
+        );
+        assert_eq!(
+            bound
+                .with_snapshot(&RevisionSet::for_session_only(), |s| Ok(s.state_version))
+                .await,
+            Err(ReadError::GrantRevoked)
+        );
+    }
+
+    // Mid-await grant expiration on a fresh grant across an async Barrier -> GrantRevoked!
+    {
+        let fresh_ctx = issue_context(&grants, read_ctx.session_pin.clone());
+        let bound_exp = resolve_bound(&state, &grants, &fresh_ctx, None)
+            .await
+            .expect("resolve before mid-await expiration");
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let grants_exp = grants.clone();
+        let gid_exp = fresh_ctx.grant_id.clone();
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let expirer = tokio::spawn(async move {
+            entered_c.wait().await;
+            grants_exp.expire_grant_for_test(&gid_exp);
+            release_c.wait().await;
+        });
+
+        entered.wait().await;
+        release.wait().await;
+        expirer.await.expect("expirer completed");
+
+        assert_eq!(
+            bound_exp.revalidate(&RevisionSet::for_session_only()).await,
+            Err(ReadError::GrantRevoked)
+        );
+        assert_eq!(
+            bound_exp
+                .with_snapshot(&RevisionSet::for_session_only(), |s| Ok(s.state_version))
+                .await,
+            Err(ReadError::GrantRevoked)
+        );
+    }
+
+    // Expired grant also maps to GrantRevoked on upfront resolve (never downgrades to 200 ScopeStale).
     let mut expired_ctx = read_ctx.clone();
     if let Some(past) = Instant::now().checked_sub(Duration::from_secs(120)) {
         let expired_issued = grants
@@ -701,6 +763,302 @@ async fn stale_after_await() {
             Some(ReadError::GrantRevoked)
         );
     }
+}
+
+#[tokio::test]
+async fn stage_transition_does_not_leak_previous_attempt_identity_and_scalars_are_o1() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p04-b04"),
+    ));
+
+    let make_phys_row = |step: u64| -> ScalarRow {
+        serde_json::from_value(serde_json::json!({
+            "kind": "physical_observation",
+            "step": step,
+            "time": step as f64 * 1e-12,
+            "solver_dt": 1e-12,
+            "mx": 1.0, "my": 0.0, "mz": 0.0,
+            "e_ex": 0.0, "e_demag": 0.0, "e_ext": 0.0, "e_total": 0.0,
+            "max_dm_dt": 1e3, "max_h_eff": 1e4, "max_h_demag": 1e3
+        }))
+        .expect("physical scalar row")
+    };
+    let make_unclassified_row = |step: u64| -> ScalarRow {
+        serde_json::from_value(serde_json::json!({
+            "step": step,
+            "time": 0.0,
+            "solver_dt": 1e-12,
+            "mx": 0.0, "my": 0.0, "mz": 1.0,
+            "e_ex": 0.0, "e_demag": 0.0, "e_ext": 0.0, "e_total": 0.0,
+            "max_dm_dt": 0.0, "max_h_eff": 0.0, "max_h_demag": 0.0
+        }))
+        .expect("legacy unclassified row")
+    };
+
+    let stage_a_id = AcceptedLiveScalarIdentity {
+        run_id: "run-ab".to_string(),
+        task_id: "task-a".to_string(),
+        step_id: "stage-a".to_string(),
+        case_id: "case-0".to_string(),
+        attempt_id: "att-a".to_string(),
+        ownership_epoch: 1,
+    };
+    let stage_b_id = AcceptedLiveScalarIdentity {
+        run_id: "run-ab".to_string(),
+        task_id: "task-b".to_string(),
+        step_id: "stage-b".to_string(),
+        case_id: "case-0".to_string(),
+        attempt_id: "att-b".to_string(),
+        ownership_epoch: 2,
+    };
+
+    // 1. Stage A running with verified active/accepted identity and physical scalar row.
+    let mut snap = make_snapshot("sess-ab", "multi-stage-run", 1_700_000_060_000).await;
+    snap.run = Some(RunManifest {
+        run_id: "run-ab".to_string(),
+        session_id: "sess-ab".to_string(),
+        status: "running".to_string(),
+        total_steps: 10,
+        final_time: Some(1e-11),
+        final_e_ex: None,
+        final_e_demag: None,
+        final_e_ext: None,
+        final_e_ani: None,
+        final_e_dmi: None,
+        final_e_rotated_dmi: None,
+        final_e_total: None,
+        artifact_dir: "/secret/artifacts".to_string(),
+    });
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 2,
+        completed_stage_indexes: vec![],
+        stages: vec![
+            make_stage_record(Some("stage-a"), StageLifecycleState::Running),
+            make_stage_record(Some("stage-b"), StageLifecycleState::Pending),
+        ],
+        stage_statuses: vec![StageLifecycleState::Running, StageLifecycleState::Pending],
+        active_stage_index: Some(0),
+        active_stage_kind: Some("relax".to_string()),
+        runtime_state: RuntimeLifecycleState::Running,
+    });
+    snap.latest_scalar_source = Some(CurrentScalarSourceState {
+        public_source: None,
+        accepted_live_identity: Some(stage_a_id.clone()),
+        active_live_identity: Some(stage_a_id.clone()),
+        series: Some(CurrentScalarSeries {
+            identity: stage_a_id.clone(),
+            row_revisions: vec![1],
+        }),
+    });
+    snap.scalar_rows.push(make_phys_row(1));
+    snap.sync_physical_scalar_cache();
+
+    let (ctx, pin) = register_live_session(&state, "sess-ab", snap, true).await;
+    let read_ctx = issue_context(&grants, pin.clone());
+
+    let obs_a = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("stage A session");
+    assert_eq!(obs_a.ref_pin.run_id.as_deref(), Some("run-ab"));
+    assert_eq!(obs_a.ref_pin.attempt_id.as_deref(), Some("att-a"));
+    assert_eq!(obs_a.ref_pin.ownership_epoch, Some(DecimalU64::new(1)));
+    let Some(ObservationData::Session(sum_a)) = obs_a.data else {
+        panic!("expected SessionSummary");
+    };
+    assert!(sum_a.sources.scalars_present);
+
+    // 2. B04 + R10: Stage transition A -> B under the SAME run_id:
+    //    Stage A's `series` and chart `scalar_rows` are retained (session.rs:3793),
+    //    while `public_source`, `accepted_live_identity`, and `active_live_identity`
+    //    are cleared and Stage B has no scalar yet -> attempt_id & ownership_epoch
+    //    MUST be None and scalars_present MUST be false!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        let se = s.stage_execution.as_mut().unwrap();
+        se.stages[0].status = StageLifecycleState::Completed;
+        se.stages[1].status = StageLifecycleState::Running;
+        se.completed_stage_indexes = vec![0];
+        se.active_stage_index = Some(1);
+        let src = s.latest_scalar_source.as_mut().unwrap();
+        src.public_source = None;
+        src.accepted_live_identity = None;
+        src.active_live_identity = None;
+        // Retain Stage A's `series` & `scalar_rows` exactly as session.rs:3793 does!
+    }
+
+    let obs_transition = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("stage A->B transition session");
+    assert_eq!(obs_transition.ref_pin.run_id.as_deref(), Some("run-ab"));
+    assert_eq!(
+        obs_transition.ref_pin.attempt_id, None,
+        "retained Stage A series must NEVER leak att-a onto Stage B"
+    );
+    assert_eq!(obs_transition.ref_pin.ownership_epoch, None);
+    let Some(ObservationData::Session(sum_t)) = obs_transition.data else {
+        panic!("expected SessionSummary");
+    };
+    assert_eq!(sum_t.active_stage_id.as_deref(), Some("stage-b"));
+    assert!(
+        !sum_t.sources.scalars_present,
+        "preserved previous-stage chart history must not report current scalars_present"
+    );
+
+    // Even if a stale Stage A `active_live_identity` lingered while Stage B is active,
+    // step_id mismatch MUST prevent att-a from leaking onto Stage B!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        guard
+            .as_mut()
+            .unwrap()
+            .latest_scalar_source
+            .as_mut()
+            .unwrap()
+            .active_live_identity = Some(stage_a_id.clone());
+    }
+    let obs_stale_stage = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("stale Stage A identity during Stage B");
+    assert_eq!(obs_stale_stage.ref_pin.attempt_id, None);
+    assert_eq!(obs_stale_stage.ref_pin.ownership_epoch, None);
+
+    // 3. First valid Stage B sample arrives through real session publish helpers ->
+    //    Stage B identity & O(1) scalars_present appear cleanly!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        crate::session::select_current_accepted_scalar_series(s, "run-ab", Some(&stage_b_id));
+        crate::session::apply_current_live_accepted_scalar_row(s, &stage_b_id, make_phys_row(1))
+            .expect("apply stage B scalar row");
+        let src = s.latest_scalar_source.as_mut().unwrap();
+        src.public_source = Some(crate::schemas::scalars::ScalarObservationSource {
+            session_id: "sess-ab".to_string(),
+            run_id: "run-ab".to_string(),
+            request_scope_epoch: pin.request_scope_epoch.clone(),
+            source_step: 1,
+            scalar_revision: s.scalar_revision,
+        });
+        src.accepted_live_identity = Some(stage_b_id.clone());
+        src.active_live_identity = Some(stage_b_id.clone());
+    }
+
+    let obs_b = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("stage B first sample");
+    assert_eq!(obs_b.ref_pin.attempt_id.as_deref(), Some("att-b"));
+    assert_eq!(obs_b.ref_pin.ownership_epoch, Some(DecimalU64::new(2)));
+    let Some(ObservationData::Session(sum_b)) = obs_b.data else {
+        panic!("expected SessionSummary");
+    };
+    assert!(sum_b.sources.scalars_present);
+
+    // 4. Confirmed terminal run: live identities cleared, public_source proves
+    //    (session_id, run_id, request_scope_epoch) -> explicitly exposes confirmed terminal attempt!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        s.run.as_mut().unwrap().status = "completed".to_string();
+        let se = s.stage_execution.as_mut().unwrap();
+        se.stages[1].status = StageLifecycleState::Completed;
+        se.runtime_state = RuntimeLifecycleState::Completed;
+        let src = s.latest_scalar_source.as_mut().unwrap();
+        src.active_live_identity = None;
+        src.accepted_live_identity = None;
+    }
+    let obs_term = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("confirmed terminal run");
+    assert_eq!(obs_term.ref_pin.attempt_id.as_deref(), Some("att-b"));
+    assert_eq!(obs_term.ref_pin.ownership_epoch, Some(DecimalU64::new(2)));
+    let Some(ObservationData::Session(sum_term)) = obs_term.data else {
+        panic!("expected SessionSummary");
+    };
+    assert!(sum_term.sources.scalars_present);
+
+    // 5. R10 O(1) cache verification: 1 physical row buried under 5,000 LegacyUnclassified rows
+    //    returns true in O(1), 5,000 LegacyUnclassified rows alone returns false in O(1),
+    //    and clear_scalar_rows_with_cache resets to false in O(1).
+    let mut big_snap = make_snapshot("sess-o1", "o1-test", 1_700_000_070_000).await;
+    big_snap.scalar_rows.push(make_phys_row(1));
+    for step in 2..=5_001 {
+        big_snap.scalar_rows.push(make_unclassified_row(step));
+    }
+    big_snap.sync_physical_scalar_cache();
+    assert!(big_snap.has_physical_scalar_observation_o1());
+
+    big_snap.clear_scalar_rows_with_cache();
+    assert!(!big_snap.has_physical_scalar_observation_o1());
+    for step in 1..=5_000 {
+        big_snap.scalar_rows.push(make_unclassified_row(step));
+    }
+    big_snap.sync_physical_scalar_cache();
+    assert!(!big_snap.has_physical_scalar_observation_o1());
+
+    // 6. R10 regression: `apply_current_live_snapshot` keeps `physical_scalar_cache`
+    //    synced in O(1) when a PhysicalObservation row is followed by a LegacyUnclassified row,
+    //    and a follow-up `apply_current_live_scalar_frame` replacing step 2 updates count to 2.
+    let mut live_snap = make_snapshot("sess-live-upd", "live-upd-test", 1_700_000_080_000).await;
+    let req_step1: crate::types::CurrentLiveSnapshotRequest = serde_json::from_value(
+        serde_json::json!({
+            "session_id": "sess-live-upd",
+            "latest_scalar_row": serde_json::to_value(make_phys_row(1)).unwrap()
+        }),
+    )
+    .expect("step 1 snapshot request");
+    crate::session::apply_current_live_snapshot(&mut live_snap, req_step1)
+        .expect("apply step 1 physical row");
+    assert_eq!(
+        live_snap.physical_scalar_cache,
+        Some(crate::types::PhysicalScalarAvailabilityCache {
+            observed_len: 1,
+            observed_revision: live_snap.scalar_revision,
+            physical_count: 1,
+        })
+    );
+    assert!(live_snap.has_physical_scalar_observation_o1());
+
+    let req_step2: crate::types::CurrentLiveSnapshotRequest = serde_json::from_value(
+        serde_json::json!({
+            "session_id": "sess-live-upd",
+            "latest_scalar_row": serde_json::to_value(make_unclassified_row(2)).unwrap()
+        }),
+    )
+    .expect("step 2 unclassified snapshot request");
+    crate::session::apply_current_live_snapshot(&mut live_snap, req_step2)
+        .expect("apply step 2 unclassified row");
+    // Tail is LegacyUnclassified, yet O(1) cache still knows physical_count == 1!
+    assert!(!live_snap.scalar_rows.last().unwrap().is_physical_observation());
+    assert_eq!(
+        live_snap.physical_scalar_cache,
+        Some(crate::types::PhysicalScalarAvailabilityCache {
+            observed_len: 2,
+            observed_revision: live_snap.scalar_revision,
+            physical_count: 1,
+        })
+    );
+    assert!(live_snap.has_physical_scalar_observation_o1());
+
+    // Replacing step 2 with a PhysicalObservation via `apply_current_live_scalar_frame` increments count to 2.
+    crate::session::apply_current_live_scalar_frame(
+        &mut live_snap,
+        crate::types::CurrentLiveScalarFrameRequest {
+            session_id: "sess-live-upd".to_string(),
+            latest_scalar_row: Some(make_phys_row(2)),
+        },
+    )
+    .expect("replace step 2 with physical row");
+    assert_eq!(
+        live_snap.physical_scalar_cache,
+        Some(crate::types::PhysicalScalarAvailabilityCache {
+            observed_len: 2,
+            observed_revision: live_snap.scalar_revision,
+            physical_count: 2,
+        })
+    );
+    assert!(live_snap.has_physical_scalar_observation_o1());
 }
 
 #[tokio::test]

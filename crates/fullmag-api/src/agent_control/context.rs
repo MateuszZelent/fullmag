@@ -22,8 +22,8 @@ use crate::router_v2::handlers::sessions::status::{
 use crate::router_v2::middleware::{session_scope, version};
 use crate::schemas::status::SessionConnectivity;
 use crate::types::{
-    AcceptedLiveScalarIdentity, AppState, LiveSessionContext, SessionStateResponse,
-    StageExecutionRecord,
+    AcceptedLiveScalarIdentity, AppState, LiveSessionContext, RuntimeLifecycleState,
+    SessionStateResponse, StageExecutionRecord, StageLifecycleState,
 };
 
 /// Lightweight, grant-verified binding to one live session without cloning
@@ -186,13 +186,56 @@ pub(crate) fn extract_active_stage_id(snapshot: &SessionStateResponse) -> Option
     Some(canonical_stage_id(record, active_index))
 }
 
-fn matching_attempt_for_run(
+fn is_confirmed_terminal_run(snapshot: &SessionStateResponse) -> bool {
+    let run_terminal = snapshot.run.as_ref().is_some_and(|run| {
+        matches!(
+            run.status.as_str(),
+            "completed" | "failed" | "cancelled" | "stopped"
+        )
+    });
+    if !run_terminal {
+        return false;
+    }
+    snapshot.stage_execution.as_ref().is_none_or(|se| {
+        matches!(
+            se.runtime_state,
+            RuntimeLifecycleState::Completed
+                | RuntimeLifecycleState::Failed
+                | RuntimeLifecycleState::Cancelled
+        )
+    })
+}
+
+fn active_non_terminal_stage_id(snapshot: &SessionStateResponse) -> Option<String> {
+    let se = snapshot.stage_execution.as_ref()?;
+    let idx = se.active_stage_index?;
+    let record = se.stages.get(idx)?;
+    if matches!(
+        record.status,
+        StageLifecycleState::Completed
+            | StageLifecycleState::Cancelled
+            | StageLifecycleState::Stopped
+            | StageLifecycleState::Failed
+            | StageLifecycleState::Skipped
+    ) {
+        return None;
+    }
+    Some(canonical_stage_id(record, idx))
+}
+
+fn matching_live_attempt(
     identity: Option<&AcceptedLiveScalarIdentity>,
     run_id: &str,
+    active_stage_id: Option<&str>,
 ) -> Option<(String, DecimalU64)> {
     let id = identity?;
     if id.run_id != run_id {
         return None;
+    }
+    if let Some(expected_stage) = active_stage_id {
+        if id.step_id.trim().is_empty() || id.step_id != expected_stage {
+            return None;
+        }
     }
     let attempt_id = id.attempt_id.trim();
     if attempt_id.is_empty() {
@@ -202,21 +245,67 @@ fn matching_attempt_for_run(
 }
 
 /// Pure in-memory extraction of `(attempt_id, ownership_epoch)` strictly scoped
-/// to `run_id`. Never carries an attempt identity across different runs.
+/// to `run_id` and active stage (B04).
+///
+/// NEVER falls back unconditionally to `series.identity`: during a stage
+/// transition A -> B where Stage A's `series` is retained for chart history
+/// while `active_live_identity` and `accepted_live_identity` are cleared, this
+/// returns `None` until Stage B publishes a verified live identity.
+///
+/// A confirmed terminal observation is handled explicitly and ONLY when the
+/// run is terminal, both live identities are absent, `public_source` proves
+/// `(session_id, run_id, request_scope_epoch)`, and `series.identity.run_id`
+/// matches `run_id`.
 pub(crate) fn extract_live_attempt_identity(
     snapshot: &SessionStateResponse,
     run_id: Option<&str>,
+    request_scope_epoch: &str,
 ) -> Option<(String, DecimalU64)> {
     let current_run_id = run_id?;
     let source = snapshot.latest_scalar_source.as_ref()?;
-    matching_attempt_for_run(source.active_live_identity.as_ref(), current_run_id)
-        .or_else(|| matching_attempt_for_run(source.accepted_live_identity.as_ref(), current_run_id))
-        .or_else(|| {
-            matching_attempt_for_run(
-                source.series.as_ref().map(|series| &series.identity),
-                current_run_id,
-            )
-        })
+    let active_stage = active_non_terminal_stage_id(snapshot);
+
+    if let Some(found) = matching_live_attempt(
+        source.active_live_identity.as_ref(),
+        current_run_id,
+        active_stage.as_deref(),
+    ) {
+        return Some(found);
+    }
+    if let Some(found) = matching_live_attempt(
+        source.accepted_live_identity.as_ref(),
+        current_run_id,
+        active_stage.as_deref(),
+    ) {
+        return Some(found);
+    }
+
+    // Explicit confirmed-terminal path only (never during an active or
+    // transitional stage A -> B window).
+    if is_confirmed_terminal_run(snapshot)
+        && source.active_live_identity.is_none()
+        && source.accepted_live_identity.is_none()
+    {
+        let public_matches = source.public_source.as_ref().is_some_and(|ps| {
+            ps.session_id == snapshot.session.session_id
+                && ps.run_id == current_run_id
+                && ps.request_scope_epoch == request_scope_epoch
+        });
+        if public_matches {
+            if let Some(series) = source.series.as_ref() {
+                if series.identity.run_id == current_run_id
+                    && !series.identity.attempt_id.trim().is_empty()
+                {
+                    return Some((
+                        series.identity.attempt_id.clone(),
+                        DecimalU64::new(series.identity.ownership_epoch),
+                    ));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_live_ref_with_epoch(
@@ -240,11 +329,14 @@ fn extract_live_ref_with_epoch(
         .map(|run| run.run_id.trim())
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
-    let (attempt_id, ownership_epoch) =
-        match extract_live_attempt_identity(snapshot, run_id.as_deref()) {
-            Some((attempt, owner)) => (Some(attempt), Some(owner)),
-            None => (None, None),
-        };
+    let (attempt_id, ownership_epoch) = match extract_live_attempt_identity(
+        snapshot,
+        run_id.as_deref(),
+        &request_scope_epoch,
+    ) {
+        Some((attempt, owner)) => (Some(attempt), Some(owner)),
+        None => (None, None),
+    };
 
     LiveRef {
         api_instance_id: version::instance_id().to_string(),

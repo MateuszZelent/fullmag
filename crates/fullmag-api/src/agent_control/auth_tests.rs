@@ -27,8 +27,9 @@ use crate::agent_control::auth::{
 };
 use crate::agent_control::config::{McpRuntimeConfig, DEFAULT_MCP_PUBLIC_PORT};
 use crate::agent_control::issuer::{
-    bind_and_spawn, is_pid_self_or_descendant_with_lookup, parse_proc_stat_ppid,
-    ControlServerConfig,
+    bind_and_spawn, classify_audit_delivery_outcome, classify_peer_lineage_with_lookup,
+    parse_proc_stat_identity, parse_proc_stat_ppid, resolve_exact_live_session_with_barrier,
+    ControlServerConfig, PeerLineage, ProcIdentity,
 };
 use crate::router_v2::middleware::auth::{
     api_auth_token_from_file, bearer_auth_middleware, is_bearer_authorized, BearerAuthState,
@@ -436,14 +437,28 @@ fn grant_is_bound_and_expires() {
             "call {i} within 60/min budget should succeed"
         );
     }
-    assert!(matches!(
+    // Rate limit (60 calls/min per grant): 61st call within 60s returns RateLimited
+    // with Retry-After rounded UP (ceil) to full seconds (S03).
+    assert_eq!(
         store.authorize(
             &Secret::new(rl_raw.as_bytes().to_vec()),
             "req-rl-over".into(),
-            t0 + Duration::from_secs(2),
+            t0 + Duration::from_millis(1_100),
         ),
-        Err(AuthError::RateLimited { .. })
-    ));
+        Err(AuthError::RateLimited {
+            retry_after_secs: 60
+        })
+    );
+    assert_eq!(
+        store.authorize(
+            &Secret::new(rl_raw.as_bytes().to_vec()),
+            "req-rl-over-2".into(),
+            t0 + Duration::from_millis(2_000),
+        ),
+        Err(AuthError::RateLimited {
+            retry_after_secs: 59
+        })
+    );
 
     // Revoke immediately blocks subsequent authorize and check_active.
     assert_eq!(store.revoke(&rl_grant.metadata.grant_id), Ok(true));
@@ -708,7 +723,121 @@ async fn issuer_rejects_replaced_session() {
     assert_eq!(stale_issue["code"], "session_changed");
     assert!(grants.list(Instant::now()).is_empty());
 
-    // 6. Fresh preview + issue against replaced session-a succeeds; agent MCP token cannot call control socket!
+    // 6. R01: Preview pins normalized (principal_id, ttl_seconds, permissions).
+    // Narrow preview -> issue omitting fields inherits narrow scope (NO escalation to 900s / 8 perms).
+    let narrow_preview = send_control_request(
+        &socket_path,
+        &json!({
+            "v": 1,
+            "control_token": control_token,
+            "op": "preview",
+            "session_id": "session-a",
+            "principal_id": "narrow-agent",
+            "ttl_seconds": 60,
+            "permissions": ["session.read"]
+        }),
+    )
+    .await;
+    assert_eq!(narrow_preview["ok"], true, "narrow preview: {narrow_preview}");
+    let np = &narrow_preview["preview"];
+    assert_eq!(np["ttl_seconds"], 60);
+    assert_eq!(np["permissions"], json!(["session.read"]));
+
+    // Issue omitting ttl_seconds/permissions/principal_id inherits the narrow preview!
+    let narrow_issued = send_control_request(
+        &socket_path,
+        &json!({
+            "v": 1,
+            "control_token": control_token,
+            "op": "issue",
+            "preview_id": np["preview_id"].as_str().unwrap(),
+            "session_id": "session-a",
+            "expected_api_instance_id": np["api_instance_id"].as_str().unwrap(),
+            "expected_session_epoch": np["session_epoch"].as_str().unwrap(),
+            "expected_request_scope_epoch": np["request_scope_epoch"].as_str().unwrap()
+        }),
+    )
+    .await;
+    assert_eq!(narrow_issued["ok"], true, "narrow issue: {narrow_issued}");
+    assert_eq!(narrow_issued["grant"]["principal_id"], "narrow-agent");
+    assert_eq!(narrow_issued["grant"]["permissions"], json!(["session.read"]));
+    let narrow_issued_ms: u64 = narrow_issued["grant"]["issued_at_unix_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let narrow_expires_ms: u64 = narrow_issued["grant"]["expires_at_unix_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(narrow_expires_ms - narrow_issued_ms, 60_000);
+    let narrow_grant_id = narrow_issued["grant"]["grant_id"].as_str().unwrap();
+    let _ = send_control_request(
+        &socket_path,
+        &json!({ "v": 1, "control_token": control_token, "op": "revoke", "grant_id": narrow_grant_id }),
+    )
+    .await;
+
+    // Attempting to escalate TTL, permissions, or principal_id against a preview -> preview_mismatch!
+    for (label, extra_key, extra_val) in [
+        ("ttl", "ttl_seconds", json!(900)),
+        ("perms", "permissions", json!(["session.read", "model.summary"])),
+        ("principal", "principal_id", json!("other-agent")),
+    ] {
+        let p_esc = send_control_request(
+            &socket_path,
+            &json!({
+                "v": 1,
+                "control_token": control_token,
+                "op": "preview",
+                "session_id": "session-a",
+                "principal_id": "narrow-agent",
+                "ttl_seconds": 60,
+                "permissions": ["session.read"]
+            }),
+        )
+        .await;
+        let pe = &p_esc["preview"];
+        let mut req = json!({
+            "v": 1,
+            "control_token": control_token,
+            "op": "issue",
+            "preview_id": pe["preview_id"].as_str().unwrap(),
+            "session_id": "session-a",
+            "expected_api_instance_id": pe["api_instance_id"].as_str().unwrap(),
+            "expected_session_epoch": pe["session_epoch"].as_str().unwrap(),
+            "expected_request_scope_epoch": pe["request_scope_epoch"].as_str().unwrap()
+        });
+        req.as_object_mut()
+            .unwrap()
+            .insert(extra_key.to_string(), extra_val);
+        let rejected = send_control_request(&socket_path, &req).await;
+        assert_eq!(rejected["ok"], false, "escalation ({label}) must fail");
+        assert_eq!(
+            rejected["code"], "preview_mismatch",
+            "escalation ({label}) response: {rejected}"
+        );
+    }
+
+    // Preview-less direct issue without explicit principal_id fails closed.
+    let no_principal = send_control_request(
+        &socket_path,
+        &json!({
+            "v": 1,
+            "control_token": control_token,
+            "op": "issue",
+            "session_id": "session-a",
+            "expected_api_instance_id": np["api_instance_id"].as_str().unwrap(),
+            "expected_session_epoch": np["session_epoch"].as_str().unwrap(),
+            "expected_request_scope_epoch": np["request_scope_epoch"].as_str().unwrap()
+        }),
+    )
+    .await;
+    assert_eq!(no_principal["ok"], false);
+    assert_eq!(no_principal["code"], "invalid_request");
+
+    // 7. Fresh preview + matching issue against replaced session-a succeeds; agent MCP token cannot call control socket!
     let preview2 = send_control_request(
         &socket_path,
         &json!({
@@ -716,7 +845,8 @@ async fn issuer_rejects_replaced_session() {
             "control_token": control_token,
             "op": "preview",
             "session_id": "session-a",
-            "principal_id": "codex-cli"
+            "principal_id": "codex-cli",
+            "ttl_seconds": 600
         }),
     )
     .await;
@@ -742,6 +872,42 @@ async fn issuer_rejects_replaced_session() {
     let bearer_token = issued["bearer_token"].as_str().unwrap().to_string();
     let grant_id = issued["grant"]["grant_id"].as_str().unwrap().to_string();
     assert!(bearer_token.starts_with(BEARER_TOKEN_PREFIX));
+
+    // R04: EOF without terminating '\n' MUST be rejected fail-closed!
+    {
+        let mut raw_stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect for EOF test");
+        let raw_no_lf = format!(
+            r#"{{"v":1,"control_token":"{control_token}","op":"list"}}"#
+        );
+        raw_stream.write_all(raw_no_lf.as_bytes()).await.unwrap();
+        raw_stream.shutdown().await.unwrap();
+        let mut reader = BufReader::new(raw_stream);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        let eof_resp: Value = serde_json::from_str(resp_line.trim()).expect("EOF error JSON");
+        assert_eq!(eof_resp["ok"], false);
+        assert_eq!(eof_resp["code"], "invalid_request");
+    }
+
+    // R04: Audit distinguishes operation acceptance from response delivery failure.
+    assert_eq!(
+        classify_audit_delivery_outcome("control.issue", "ok", true),
+        "ok"
+    );
+    assert_eq!(
+        classify_audit_delivery_outcome("control.issue", "ok", false),
+        "issue_accepted_delivery_failed"
+    );
+    assert_eq!(
+        classify_audit_delivery_outcome("control.list", "ok", false),
+        "ok_response_delivery_failed"
+    );
+    assert_eq!(
+        classify_audit_delivery_outcome("control.issue", "session_changed", false),
+        "error_response_delivery_failed"
+    );
 
     // Agent cannot reuse its MCP bearer token on the admin control socket.
     let agent_admin = send_control_request(
@@ -782,22 +948,100 @@ async fn issuer_rejects_replaced_session() {
         Err(AuthError::Revoked)
     );
 
-    // 7. PPID-chain check blocks self and descendants (workers/scripts), admits external operator process.
-    let mut parents = HashMap::new();
-    parents.insert(100_u32, 1_u32); // fullmag-api (self)
-    parents.insert(200_u32, 100_u32); // direct Python script child
-    parents.insert(201_u32, 200_u32); // solver worker grandchild
-    parents.insert(300_u32, 50_u32); // external docker exec client
-    parents.insert(50_u32, 1_u32); // containerd/conmon
-    let lookup = |pid: u32| parents.get(&pid).copied();
+    // 8. R02: Deterministic mid-await session replacement inside resolve_exact_live_session fails closed!
+    {
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let state_repl = state.clone();
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let replacer = tokio::spawn(async move {
+            entered_c.wait().await;
+            let _ = register_session(&state_repl, "session-a", "mid-await-replaced", false).await;
+            release_c.wait().await;
+        });
+        let resolved =
+            resolve_exact_live_session_with_barrier(&state, "session-a", entered, release).await;
+        replacer.await.expect("replacer finished");
+        assert!(
+            resolved.is_none(),
+            "session replaced mid-await MUST NOT resolve stale LiveSessionContext"
+        );
+    }
 
-    assert!(is_pid_self_or_descendant_with_lookup(100, 100, false, lookup));
-    assert!(is_pid_self_or_descendant_with_lookup(200, 100, false, lookup));
-    assert!(is_pid_self_or_descendant_with_lookup(201, 100, false, lookup));
-    assert!(!is_pid_self_or_descendant_with_lookup(300, 100, false, lookup));
+    // 9. R03: Tri-state peer lineage check (VerifiedNotDescendant vs DescendantOfApi vs Indeterminate)
+    //    including rootless Podman PID namespace (`ppid == 0`), unreadable `/proc`, cycles, depth, and PID reuse!
+    let mut procs = HashMap::new();
+    procs.insert(100_u32, ProcIdentity { ppid: 1, starttime: 10 }); // fullmag-api (self)
+    procs.insert(200_u32, ProcIdentity { ppid: 100, starttime: 20 }); // direct Python child
+    procs.insert(201_u32, ProcIdentity { ppid: 200, starttime: 21 }); // solver worker grandchild
+    procs.insert(300_u32, ProcIdentity { ppid: 50, starttime: 30 }); // external exec client under init
+    procs.insert(50_u32, ProcIdentity { ppid: 1, starttime: 5 });
+    procs.insert(301_u32, ProcIdentity { ppid: 0, starttime: 31 }); // rootless Podman exec (`ppid == 0` in PID ns)
+    procs.insert(400_u32, ProcIdentity { ppid: 401, starttime: 40 }); // cycle A -> B
+    procs.insert(401_u32, ProcIdentity { ppid: 400, starttime: 41 }); // cycle B -> A
+    let lookup = |pid: u32| procs.get(&pid).copied();
+
     assert_eq!(
-        parse_proc_stat_ppid("201 (python3 (evil)) S 100 100 100 0 -1 4194304"),
-        Some(100)
+        classify_peer_lineage_with_lookup(100, 100, false, lookup),
+        PeerLineage::DescendantOfApi
+    );
+    assert_eq!(
+        classify_peer_lineage_with_lookup(200, 100, false, lookup),
+        PeerLineage::DescendantOfApi
+    );
+    assert_eq!(
+        classify_peer_lineage_with_lookup(201, 100, false, lookup),
+        PeerLineage::DescendantOfApi
+    );
+    assert_eq!(
+        classify_peer_lineage_with_lookup(300, 100, false, lookup),
+        PeerLineage::VerifiedNotDescendant
+    );
+    assert_eq!(
+        classify_peer_lineage_with_lookup(301, 100, false, lookup),
+        PeerLineage::VerifiedNotDescendant
+    );
+    // Missing/unreadable /proc -> Indeterminate (FAIL CLOSED!).
+    assert_eq!(
+        classify_peer_lineage_with_lookup(999, 100, false, lookup),
+        PeerLineage::Indeterminate
+    );
+    // Cycle -> Indeterminate (FAIL CLOSED!).
+    assert_eq!(
+        classify_peer_lineage_with_lookup(400, 100, false, lookup),
+        PeerLineage::Indeterminate
+    );
+    // Depth limit overflow -> Indeterminate (FAIL CLOSED!).
+    assert_eq!(
+        classify_peer_lineage_with_lookup(500, 100, false, |pid| Some(ProcIdentity {
+            ppid: pid + 1,
+            starttime: 1,
+        })),
+        PeerLineage::Indeterminate
+    );
+    // PID reuse (`starttime` changes between start & end of walk) -> Indeterminate (FAIL CLOSED!).
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    assert_eq!(
+        classify_peer_lineage_with_lookup(301, 100, false, |_pid| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(ProcIdentity {
+                ppid: 0,
+                starttime: if n < 2 { 31 } else { 999 },
+            })
+        }),
+        PeerLineage::Indeterminate
+    );
+
+    // /proc/<pid>/stat parser handles spaces & parentheses in `comm` AND extracts field 22 (`starttime`).
+    let stat_line = "201 (python3 (evil)) S 100 100 100 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 12345 10";
+    assert_eq!(parse_proc_stat_ppid(stat_line), Some(100));
+    assert_eq!(
+        parse_proc_stat_identity(stat_line),
+        Some(ProcIdentity {
+            ppid: 100,
+            starttime: 987654
+        })
     );
 
     handle.shutdown().await;

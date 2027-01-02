@@ -98,12 +98,8 @@ pub(crate) fn summarize_session(bound: &BoundRead, snapshot: &SessionStateRespon
         stage_execution_present: snapshot.stage_execution.is_some(),
         solver_profile_present: snapshot.solver_profile.config.enabled
             || !snapshot.solver_profile.latest_samples.is_empty(),
-        // Reverse scan hits the latest physical sample in O(1) on active runs.
-        scalars_present: snapshot
-            .scalar_rows
-            .iter()
-            .rev()
-            .any(|row| row.is_physical_observation()),
+        // Strictly O(1) read from maintained physical-observation availability state (R10).
+        scalars_present: snapshot.has_physical_scalar_observation_o1(),
     };
 
     let is_fem = is_fem_snapshot(snapshot);

@@ -1609,6 +1609,17 @@ pub(crate) struct CurrentScalarSourceState {
     pub series: Option<CurrentScalarSeries>,
 }
 
+/// O(1) physical-observation availability cache maintained alongside
+/// `SessionStateResponse::scalar_rows` across publish, clear, restore, and
+/// stage transitions so observer reads never scan `scalar_rows` under the
+/// snapshot read lock (R10).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhysicalScalarAvailabilityCache {
+    pub observed_len: usize,
+    pub observed_revision: u64,
+    pub physical_count: usize,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub(crate) struct SessionStateResponse {
     pub session_protocol_version: String,
@@ -1637,6 +1648,9 @@ pub(crate) struct SessionStateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_document: Option<SceneDocument>,
     pub scalar_rows: Vec<ScalarRow>,
+    /// O(1) physical-observation count cache synchronized on publish/clear/restore.
+    #[serde(skip, default)]
+    pub physical_scalar_cache: Option<PhysicalScalarAvailabilityCache>,
     /// Process-local source binding; never inferred by read handlers or
     /// deserialized from imported snapshots.
     #[serde(skip)]
@@ -1796,6 +1810,119 @@ pub(crate) struct PairedScriptRestoreSnapshot {
 }
 
 impl SessionStateResponse {
+    /// Clear `scalar_rows` and reset the O(1) physical-observation cache after
+    /// updating `scalar_revision`.
+    pub(crate) fn clear_scalar_rows_with_cache(&mut self) {
+        self.scalar_rows.clear();
+        self.physical_scalar_cache = Some(PhysicalScalarAvailabilityCache {
+            observed_len: 0,
+            observed_revision: self.scalar_revision,
+            physical_count: 0,
+        });
+    }
+
+    /// Recompute the O(1) physical-observation count once on bulk restore/load
+    /// outside hot read paths.
+    pub(crate) fn sync_physical_scalar_cache(&mut self) {
+        let physical_count = self
+            .scalar_rows
+            .iter()
+            .filter(|row| row.is_physical_observation())
+            .count();
+        self.physical_scalar_cache = Some(PhysicalScalarAvailabilityCache {
+            observed_len: self.scalar_rows.len(),
+            observed_revision: self.scalar_revision,
+            physical_count,
+        });
+    }
+
+    /// Upsert one scalar row at the tail, advance `scalar_revision` on change,
+    /// and maintain the O(1) physical-observation count delta atomically (R10).
+    pub(crate) fn upsert_scalar_row_with_cache(&mut self, row: ScalarRow) -> bool {
+        let prev_len = self.scalar_rows.len();
+        let prev_revision = self.scalar_revision;
+        let replaced_was_physical = self
+            .scalar_rows
+            .last()
+            .filter(|last| last.step == row.step)
+            .map(|last| last.is_physical_observation());
+        let new_is_physical = row.is_physical_observation();
+        if crate::session::upsert_scalar_row(&mut self.scalar_rows, row) {
+            self.scalar_revision = self.scalar_revision.wrapping_add(1).max(1);
+            self.record_scalar_row_upsert_delta(
+                prev_len,
+                prev_revision,
+                replaced_was_physical,
+                new_is_physical,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update the O(1) physical-observation count after `upsert_scalar_row`
+    /// mutates `scalar_rows` and advances `scalar_revision`.
+    pub(crate) fn record_scalar_row_upsert_delta(
+        &mut self,
+        prev_len: usize,
+        prev_revision: u64,
+        replaced_was_physical: Option<bool>,
+        new_is_physical: bool,
+    ) {
+        if let Some(cache) = self.physical_scalar_cache {
+            if cache.observed_len == prev_len && cache.observed_revision == prev_revision {
+                let mut count = cache.physical_count;
+                if replaced_was_physical == Some(true) {
+                    count = count.saturating_sub(1);
+                }
+                if new_is_physical {
+                    count = count.saturating_add(1);
+                }
+                self.physical_scalar_cache = Some(PhysicalScalarAvailabilityCache {
+                    observed_len: self.scalar_rows.len(),
+                    observed_revision: self.scalar_revision,
+                    physical_count: count,
+                });
+                return;
+            }
+        }
+        self.sync_physical_scalar_cache();
+    }
+
+    /// Strictly O(1) check for current physical scalar availability under a
+    /// brief snapshot read lock (never scans `scalar_rows`).
+    ///
+    /// Accounts for stage transitions that retain prior-stage chart history
+    /// while clearing `public_source`, `accepted_live_identity`, and
+    /// `active_live_identity` (returns `false` until the new stage publishes).
+    pub(crate) fn has_physical_scalar_observation_o1(&self) -> bool {
+        if self.scalar_rows.is_empty() {
+            return false;
+        }
+        if let Some(source) = self.latest_scalar_source.as_ref() {
+            if source.series.is_some()
+                && source.public_source.is_none()
+                && source.accepted_live_identity.is_none()
+                && source.active_live_identity.is_none()
+            {
+                return false;
+            }
+        }
+        if let Some(cache) = self.physical_scalar_cache {
+            if cache.observed_len == self.scalar_rows.len()
+                && cache.observed_revision == self.scalar_revision
+            {
+                return cache.physical_count > 0;
+            }
+        }
+        // Uncached direct-mutation fallback (e.g. unit test pushing directly
+        // to `scalar_rows`): check only the single tail entry in O(1).
+        self.scalar_rows
+            .last()
+            .is_some_and(|row| row.is_physical_observation())
+    }
+
     /// Push a committed `SceneDocument` into the bounded 32-revision ring buffer.
     pub(crate) fn record_scene_history(&mut self, scene: SceneDocument) {
         if let Some(last) = self.scene_history.back_mut() {
@@ -3439,6 +3566,7 @@ mod tests {
             simulation_preparation: None,
             scene_document: Some(scene_document),
             scalar_rows: Vec::new(),
+            physical_scalar_cache: None,
             latest_scalar_source: None,
             engine_log: Vec::new(),
             solver_profile: SolverProfileResource::default(),

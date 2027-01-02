@@ -17,7 +17,7 @@ use fullmag_application::agent_control::{
 };
 use ring::constant_time::verify_slices_are_equal;
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::router_v2::middleware::session_scope;
@@ -74,12 +74,52 @@ impl fmt::Display for Secret {
     }
 }
 
-fn zeroize_bytes(bytes: &mut [u8]) {
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for slot in bytes.iter_mut() {
         // SAFETY: `slot` is a valid, aligned mutable reference to a `u8` inside `bytes`.
         unsafe { std::ptr::write_volatile(slot, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Redacted UTF-8 string buffer that volatile-zeroizes its backing storage on drop.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ZeroizingString(String);
+
+impl ZeroizingString {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        // SAFETY: we immediately drop `self.0` right after zeroing all bytes;
+        // zero bytes are valid UTF-8 and never observed as a string afterwards.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        zeroize_bytes(bytes);
+    }
+}
+
+impl fmt::Debug for ZeroizingString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingString([REDACTED])")
+    }
+}
+
+impl fmt::Display for ZeroizingString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
@@ -149,6 +189,9 @@ pub(crate) struct StoredPreview {
     pub preview_id: String,
     pub context_id: u64,
     pub session_pin: SessionPin,
+    pub principal_id: PrincipalId,
+    pub ttl_seconds: u64,
+    pub permissions: Vec<ObserverPermission>,
     pub expires_at: Instant,
 }
 
@@ -429,7 +472,11 @@ impl GrantStore {
             let oldest = stored.recent_calls.front().copied().unwrap_or(now);
             let elapsed = now.saturating_duration_since(oldest);
             let remaining = RATE_LIMIT_WINDOW.saturating_sub(elapsed);
-            let retry_after_secs = remaining.as_secs().max(1);
+            // Round Retry-After UP (ceil) to full seconds (S03).
+            let retry_after_secs = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .max(1);
             return Err(AuthError::RateLimited { retry_after_secs });
         }
         stored.recent_calls.push_back(now);
@@ -648,10 +695,30 @@ impl GrantStore {
         verify_slices_are_equal(&candidate, &self.gateway_token_sha256).is_ok()
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_grant_for_test(&self, grant_id: &GrantId) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stored) = guard
+            .grants
+            .iter_mut()
+            .find(|g| g.metadata.grant_id == *grant_id)
+        {
+            stored.expires_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
     pub(crate) fn store_preview(
         &self,
         context_id: u64,
         session_pin: SessionPin,
+        principal_id: PrincipalId,
+        ttl_seconds: u64,
+        permissions: Vec<ObserverPermission>,
         now: Instant,
     ) -> Result<String, AuthError> {
         if !self.enabled {
@@ -676,6 +743,9 @@ impl GrantStore {
             preview_id: preview_id.clone(),
             context_id,
             session_pin,
+            principal_id,
+            ttl_seconds,
+            permissions,
             expires_at: now + PREVIEW_TTL,
         });
         Ok(preview_id)
