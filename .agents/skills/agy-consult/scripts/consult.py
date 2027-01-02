@@ -58,7 +58,8 @@ TIMEOUT_MINUTES = {MODELS["carbon"]: 60, MODELS["neon"]: 120}
 EXIT_GRACE_SECONDS = 30
 # Linux epoll_wait accepts a signed 32-bit timeout in milliseconds.
 MAX_MINUTES = (2_147_483_647 // 1000 - EXIT_GRACE_SECONDS) // 60
-MAX_ANSWER_CHARS = 32_768
+MAX_QUESTION_BYTES = 256 * 1024
+MAX_ANSWER_CHARS = 1_048_576
 PROJECT_REVIEW = (
     "Respond in the user's language. Use only the built-in read_file tool. "
     "Find relevant files yourself under the workspace roots below. Start with AGY_INDEX.txt "
@@ -90,7 +91,6 @@ SETTINGS = {
                             ("command", "read_file", "write_file", "mcp",
                              "read_url", "download_url", "execute_url")]},
 }
-MAX_BYTES = 16_384
 TOPIC = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 SENSITIVE = re.compile(
     r"(?i)@|(?:^|[\s/\\])\.env\b|-----BEGIN [^-]*PRIVATE KEY|"
@@ -137,9 +137,9 @@ def save(path, data):
 
 
 def question():
-    data = sys.stdin.buffer.read(MAX_BYTES + 1)
-    if not data.strip() or len(data) > MAX_BYTES:
-        raise Stop(f"Provide a nonempty question of at most {MAX_BYTES} bytes.")
+    data = sys.stdin.buffer.read(MAX_QUESTION_BYTES + 1)
+    if not data.strip() or len(data) > MAX_QUESTION_BYTES:
+        raise Stop(f"Provide a nonempty question of at most {MAX_QUESTION_BYTES} bytes.")
     text = data.decode("utf-8").strip()
     if (not text or SENSITIVE.search(text) or LOCAL_PATH.search(text) or str(HOME) in text
             or str(Path.cwd()) in text or any(ord(c) < 32 and c not in "\r\n\t" for c in text)):
@@ -699,15 +699,17 @@ class Review:
         answer = result.get("response")
         if not isinstance(answer, str) or not answer.strip():
             raise Stop("agy returned an empty answer.", "empty_response")
+        required = self.state.get("required_files", [])
+        coverage = self.coverage() if required else {}
+        reads = {p: coverage.get(p, "unread") for p in required}
         if len(answer) > MAX_ANSWER_CHARS:
-            raise Stop(f"Answer exceeds {MAX_ANSWER_CHARS} characters.", "response_too_long")
-        required = set(self.state.get("required_files", []))
+            raise Stop(f"Answer has {len(answer)} characters, limit is {MAX_ANSWER_CHARS}.",
+                       "response_too_long", reads or None)
         if required:
-            coverage = self.coverage()
-            complete = sum(coverage.get(p) == "complete" for p in required)
+            complete = sum(value == "complete" for value in reads.values())
             if complete != len(required):
                 raise Stop(f"CLI confirmed complete reads of {complete} of {len(required)} files.",
-                           "incomplete_reads", {p: coverage.get(p, "unread") for p in sorted(required)})
+                           "incomplete_reads", reads)
         if self.files and not self.reads:
             raise Stop("CLI did not confirm a source read.")
         return answer
@@ -790,6 +792,7 @@ def turn(args, state, path, empty, folders, text, stack):
                 "billing": "subscription-only", "preview_id": token, "files": sorted(manifest),
                 "changes": changes(state.get("manifest"), manifest),
                 "bytes": len(message.encode()), "question_bytes": question_size,
+                "max_question_bytes": MAX_QUESTION_BYTES, "max_answer_chars": MAX_ANSWER_CHARS,
                 "timeout_seconds": timeout}
     if token != args.preview_id:
         raise Stop("Missing or stale preview. Review the current question and files before sending.",
