@@ -69,16 +69,14 @@ pub(crate) fn execute(
     let mut record_error = None;
     let interrupt = live.as_ref().and_then(|v| v.interrupt_requested);
     let mut observe = |sample: Observation| {
-        let [mx,my,mz] = sample.mean;
-        let [e_ex,e_demag,e_ext] = sample.energies;
-        let mut row = StepStats {
-            step: sample.step, time: plan.time_stage.start_time_s, dt: 0.,
-            mx, my, mz, e_ex, e_demag, e_ext, e_total: e_ex+e_demag+e_ext,
-            max_torque_Apm: sample.torque, max_torque_all_Apm: sample.torque,
-            max_torque_T: sample.torque * (4e-7*std::f64::consts::PI),
-            wall_time_ns: start.elapsed().as_nanos() as u64,
-            ..Default::default()
-        };
+        let mut row = StepStats::tangent_newton(
+            sample.step,
+            plan.time_stage.start_time_s,
+            sample.mean,
+            sample.energies,
+            sample.torque,
+            start.elapsed().as_nanos() as u64,
+        );
         super::scalars::ensure_fem_object_scalars(&mut row, plan);
         report("queueing Newton sample");
         if let Err(e) = artifacts.record_scalar(&row) {

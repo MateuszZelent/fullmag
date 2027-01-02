@@ -187,6 +187,7 @@ fn stats(
     s.elastic_residual_norm = eval.elastic_res;
     s.gauss_residual_norm = eval.gauss_res;
     s.pseudo_time_s = None;
+    s.mark_unmeasured_scalars(&["solver_dt", "max_dm_dt"]);
     s.relaxation_line_search_wall_time_ns = evaluate_ns;
     s.relaxation_retraction_wall_time_ns = retract_ns;
     s.relaxation_state_copy_wall_time_ns = copy_ns;

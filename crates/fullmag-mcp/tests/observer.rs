@@ -491,10 +491,11 @@ impl FakeObserver {
                     }),
                     stage_timings_ms: Some(StageTimingsMs {
                         total_step_ms: Some(FiniteF64::new(4.0).unwrap()),
+                        rhs_ms: Some(FiniteF64::new(3.4).unwrap()),
                         exchange_ms: Some(FiniteF64::new(0.8).unwrap()),
                         demag_ms: Some(FiniteF64::new(2.2).unwrap()),
                         local_fields_ms: Some(FiniteF64::new(0.4).unwrap()),
-                        integrator_ms: Some(FiniteF64::new(0.6).unwrap()),
+                        integrator_ms: None,
                         publish_ms: None,
                     }),
                 })),

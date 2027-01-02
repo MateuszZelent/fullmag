@@ -62,6 +62,7 @@ mod analysis;
 mod artifacts;
 mod assets;
 mod build_info;
+mod compiled_verification_lock;
 mod coordinator_persistence;
 pub(crate) mod compute_operator_env;
 pub(crate) mod data_root;
@@ -1483,6 +1484,7 @@ mod realtime_change_tests {
                 per_object_scalars: HashMap::new(),
                 direct_spin_torque: None,
                 table_expressions: Vec::new(),
+                unmeasured_scalars: Default::default(),
             },
             terminal,
         }

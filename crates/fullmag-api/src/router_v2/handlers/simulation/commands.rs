@@ -143,6 +143,26 @@ async fn submit_new_structured_command(
 ) -> Result<CommandResponse, ApiError> {
     validate_initial_state_command(&req)?;
     validate_optional_request_context(&state, context).await?;
+    // R21: Hold shared `flock(LOCK_SH | LOCK_NB)` on the compiled-verification
+    // mutex across Compute / Solve / preparation admission so a running
+    // compiled verification gate (holding `LOCK_EX`) rejects new Compute with
+    // HTTP 409 `compiled_verification_in_progress`, while concurrent Solves
+    // share `LOCK_SH` without blocking each other.
+    let _compiled_verification_guard = if matches!(
+        &req,
+        StructuredCommandRequest::Run { .. }
+            | StructuredCommandRequest::Relax { .. }
+            | StructuredCommandRequest::Solve { .. }
+            | StructuredCommandRequest::Resume { .. }
+            | StructuredCommandRequest::MeshBuild { .. }
+            | StructuredCommandRequest::FdmGridRefresh { .. }
+            | StructuredCommandRequest::ComputeFields { .. }
+            | StructuredCommandRequest::ComputeEnergies { .. }
+    ) {
+        Some(crate::compiled_verification_lock::acquire_compute_admission_guard()?)
+    } else {
+        None
+    };
     let mesh_replay = if let Some(ctx) = context.filter(|_| crate::live_accepted_execution::docker_api_only_runtime()) {
         crate::live_mesh_refinement::MeshReplay::capture(ctx, &req, request_key.as_deref())?
     } else {

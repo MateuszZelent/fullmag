@@ -830,6 +830,7 @@ pub(crate) async fn test_app_state_with_live_session() -> Arc<AppState> {
         scalar_rows: Vec::new(),
         physical_scalar_cache: None,
         latest_scalar_source: None,
+        accepted_projection_evidence: Default::default(),
         engine_log: Vec::new(),
         solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
         quantities: Vec::new(),
@@ -2683,6 +2684,7 @@ fn sample_scalar_row(step: u64, time: f64, e_total: f64) -> ScalarRow {
         per_object_scalars: HashMap::new(),
         direct_spin_torque: None,
         table_expressions: Vec::new(),
+        unmeasured_scalars: Default::default(),
     }
 }
 
@@ -3099,6 +3101,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 per_object_scalars: HashMap::new(),
                 direct_spin_torque: None,
                 table_expressions: Vec::new(),
+                unmeasured_scalars: Default::default(),
             },
             ScalarRow {
                 kind: fullmag_quantities::StepDataKind::PhysicalObservation,
@@ -3131,6 +3134,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 per_object_scalars: HashMap::new(),
                 direct_spin_torque: None,
                 table_expressions: Vec::new(),
+                unmeasured_scalars: Default::default(),
             },
         ];
         snapshot.stage_execution = Some(StageExecutionState {
@@ -3487,6 +3491,7 @@ async fn test_router_with_session_state_and_artifact_dir() -> (axum::Router, Arc
         scalar_rows: Vec::new(),
         physical_scalar_cache: None,
         latest_scalar_source: None,
+        accepted_projection_evidence: Default::default(),
         engine_log: Vec::new(),
         solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
         quantities: Vec::new(),
@@ -3712,6 +3717,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         scalar_rows: Vec::new(),
         physical_scalar_cache: None,
         latest_scalar_source: None,
+        accepted_projection_evidence: Default::default(),
         engine_log: Vec::new(),
         solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
         quantities: Vec::new(),
@@ -64890,6 +64896,7 @@ async fn concurrent_sessions_sample_dot_1_and_sample_underscore_1_never_collide_
                 scalar_rows: Vec::new(),
                 physical_scalar_cache: None,
                 latest_scalar_source: None,
+                accepted_projection_evidence: Default::default(),
                 engine_log: Vec::new(),
                 solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
                 quantities: Vec::new(),
@@ -66023,6 +66030,7 @@ async fn gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gp
             scalar_rows: Vec::new(),
             physical_scalar_cache: None,
             latest_scalar_source: None,
+            accepted_projection_evidence: Default::default(),
             engine_log: Vec::new(),
             solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
             quantities: Vec::new(),

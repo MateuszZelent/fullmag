@@ -25,7 +25,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use axum::{
-    body::Body,
+    body::{to_bytes, Body},
     extract::{Request, State},
     http::{
         header::{
@@ -40,7 +40,7 @@ use axum::{
 use fullmag_application::agent_control::ReadContext;
 use fullmag_mcp::{
     build_transport_with_config, GrantLivenessCheck, ListCursorStore, McpService,
-    McpTransportConfig, ObserverToolService, WireProfile,
+    McpTransportConfig, ObserverToolService, WireProfile, MAX_RESPONSE_WIRE_BYTES,
 };
 use tower::{Service, ServiceExt};
 
@@ -337,6 +337,102 @@ fn safe_audit_action(method: &Method, headers: &HeaderMap) -> String {
     }
 }
 
+fn is_safe_audit_error_code(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 40
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_mcp_response_json(headers: &HeaderMap, body: &[u8]) -> Option<serde_json::Value> {
+    if body.is_empty() {
+        return None;
+    }
+    let is_sse = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if is_sse {
+        let text = std::str::from_utf8(body).ok()?;
+        let mut data_lines = Vec::new();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data:") {
+                let trimmed = payload.trim();
+                if !trimmed.is_empty() && trimmed != "[DONE]" {
+                    data_lines.push(trimmed);
+                }
+            }
+        }
+        if data_lines.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&data_lines.join("\n")).ok()
+    } else {
+        serde_json::from_slice::<serde_json::Value>(body).ok()
+    }
+}
+
+fn extract_safe_tool_error_code(rpc_value: &serde_json::Value) -> Option<String> {
+    if let Some(code) = rpc_value
+        .pointer("/result/structuredContent/error/code")
+        .or_else(|| rpc_value.pointer("/result/structuredContent/code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|c| is_safe_audit_error_code(c))
+    {
+        return Some(code.to_owned());
+    }
+    let text = rpc_value
+        .pointer("/result/content/0/text")
+        .and_then(serde_json::Value::as_str)?;
+    let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+    parsed
+        .pointer("/error/code")
+        .or_else(|| parsed.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|c| is_safe_audit_error_code(c))
+        .map(str::to_owned)
+}
+
+/// Classify the audit outcome strictly separating HTTP status from JSON-RPC /
+/// MCP tool errors (R19). Never logs payload text or secrets.
+fn classify_mcp_audit_outcome(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> String {
+    if !status.is_success() {
+        return format!("http_{}", status.as_u16());
+    }
+    if status == StatusCode::ACCEPTED && body.is_empty() {
+        return "ok".to_string();
+    }
+    let Some(rpc_value) = parse_mcp_response_json(headers, body) else {
+        return format!("http_{}_unclassified", status.as_u16());
+    };
+    if rpc_value.get("error").is_some_and(|e| !e.is_null()) {
+        if let Some(code) = rpc_value
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_i64)
+        {
+            return format!("http_{}_rpc_error_{code}", status.as_u16());
+        }
+        return format!("http_{}_rpc_error", status.as_u16());
+    }
+    if rpc_value
+        .pointer("/result/isError")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        if let Some(code) = extract_safe_tool_error_code(&rpc_value) {
+            return format!("http_{}_tool_error:{code}", status.as_u16());
+        }
+        return format!("http_{}_tool_error", status.as_u16());
+    }
+    if rpc_value.get("result").is_some() {
+        return "ok".to_string();
+    }
+    format!("http_{}_unclassified", status.as_u16())
+}
+
 /// Outer ingress guard mounted OUTSIDE `CorsLayer` on BOTH normal and
 /// `runtime_diagnostic_only` router branches.
 ///
@@ -353,6 +449,14 @@ pub(crate) async fn mcp_outer_ingress_guard_middleware(
 
     let started = Instant::now();
     let rid = request_id::resolve_request_id(req.headers());
+    // Persist the single resolved request ID into request headers BEFORE
+    // entering inner `request_id_middleware`, auth, and transport so HTTP
+    // headers, JSON responses, `ReadContext.request_id`, and `AuditRing` all
+    // share the exact same correlation ID (R19).
+    if let Ok(value) = HeaderValue::from_str(&rid) {
+        req.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), value);
+    }
 
     let runtime = match &ingress {
         McpIngress::Off => {
@@ -783,12 +887,15 @@ impl Service<Request<Body>> for McpRouteService {
                 .await
                 .expect("McpService error is Infallible");
             let status = mcp_resp.status();
-            let resp_bytes = response_content_length(mcp_resp.headers());
-            let outcome = if status.is_success() {
-                "ok".to_string()
-            } else {
-                format!("http_{}", status.as_u16())
-            };
+            let (parts, body) = mcp_resp.into_parts();
+            let body_bytes = to_bytes(
+                Body::new(body),
+                MAX_RESPONSE_WIRE_BYTES.saturating_add(4096),
+            )
+            .await
+            .unwrap_or_default();
+            let resp_bytes = body_bytes.len() as u64;
+            let outcome = classify_mcp_audit_outcome(status, &parts.headers, &body_bytes);
 
             runtime.audit.record(
                 &read_ctx.request_id,
@@ -801,8 +908,7 @@ impl Service<Request<Body>> for McpRouteService {
                 resp_bytes,
             );
 
-            let (parts, body) = mcp_resp.into_parts();
-            let mut response = Response::from_parts(parts, Body::new(body));
+            let mut response = Response::from_parts(parts, Body::from(body_bytes));
             attach_mcp_security_headers(&mut response, &read_ctx.request_id);
             Ok(response)
         })

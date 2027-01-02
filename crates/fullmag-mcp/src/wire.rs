@@ -440,13 +440,17 @@ fn validate_observation_data(obs: &Observation, data: &ObservationData) -> Resul
             if let Some(ref kind) = st.stage_kind {
                 validate_id(kind, "stage_kind")?;
             }
-            // R08: limit / cancellation / error stop reasons can NEVER claim converged=true.
+            // R08 + R15: limit / cancellation / error / gradient-stagnation stop
+            // reasons can NEVER claim converged=true (`accepted_field_materialization_worker.rs:1303`).
             if matches!(
                 st.reason,
                 Some(
                     StageStopReasonCode::MaxSteps
+                        | StageStopReasonCode::MaxPseudotime
+                        | StageStopReasonCode::MaxPhysicalTime
                         | StageStopReasonCode::UserCancelled
                         | StageStopReasonCode::BackendError
+                        | StageStopReasonCode::Gradient
                 )
             ) && st.converged
             {

@@ -1827,6 +1827,7 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
             physical_count: 0,
         }),
         latest_scalar_source: None,
+        accepted_projection_evidence: Default::default(),
         engine_log: Vec::new(),
         solver_profile: req.solver_profile.clone().unwrap_or_default(),
         quantities: Vec::new(),
@@ -5161,6 +5162,7 @@ mod tests {
             per_object_scalars: HashMap::new(),
             direct_spin_torque: None,
             table_expressions: Vec::new(),
+            unmeasured_scalars: Default::default(),
         }
     }
 

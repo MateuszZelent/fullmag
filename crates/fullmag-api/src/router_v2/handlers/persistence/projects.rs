@@ -455,6 +455,8 @@ pub async fn submit_run(
     }
     let asset_paths = request.asset_paths;
     let (accepted, materialized) = tokio::task::spawn_blocking(move || {
+        let _compiled_verification_guard =
+            crate::compiled_verification_lock::acquire_compute_admission_guard()?;
         let store_root = state
             .submit_store_root
             .as_ref()
@@ -580,6 +582,8 @@ pub async fn submit_batch(
     let idempotency_key = request.idempotency_key;
     let asset_paths = request.asset_paths;
     let receipt = tokio::task::spawn_blocking(move || {
+        let _compiled_verification_guard =
+            crate::compiled_verification_lock::acquire_compute_admission_guard()?;
         let store_root = state
             .submit_store_root
             .as_ref()
@@ -885,6 +889,14 @@ pub async fn command_batch(
     };
     let wake_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _compiled_verification_guard = if matches!(
+            request.action,
+            ProjectBatchCommandAction::ResumeAdmission | ProjectBatchCommandAction::Retry
+        ) {
+            Some(crate::compiled_verification_lock::acquire_compute_admission_guard()?)
+        } else {
+            None
+        };
         let store_root = state
             .submit_store_root
             .as_ref()
@@ -1340,6 +1352,8 @@ pub async fn materialize_run(
     let run_id = RunId::parse(run_id)
         .map_err(|error| ApiError::bad_request(format!("invalid run_id: {error}")))?;
     let catalog = tokio::task::spawn_blocking(move || {
+        let _compiled_verification_guard =
+            crate::compiled_verification_lock::acquire_compute_admission_guard()?;
         let store_root = state
             .submit_store_root
             .as_ref()
@@ -1747,6 +1761,8 @@ pub async fn retry_run_task(
         .map_err(|error| ApiError::bad_request(format!("invalid task_id: {error}")))?;
     let wake_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _compiled_verification_guard =
+            crate::compiled_verification_lock::acquire_compute_admission_guard()?;
         let store_root = state
             .submit_store_root
             .as_ref()

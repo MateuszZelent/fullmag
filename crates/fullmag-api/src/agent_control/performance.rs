@@ -6,12 +6,19 @@
 //!
 //! Attempt-bound lineage proof (`accepted_solver_profile.rs:83`):
 //! `SolverProfileResource` does not carry `(run_id, attempt_id, ownership_epoch)`
-//! at the top level, and `accepted_solver_profile::load_projection` retains only
-//! the last step's profile snapshot without a trace. Therefore a closed solver
-//! profile sample is admitted ONLY when `sample.trace` explicitly proves
-//! membership in the pinned `(run_id, attempt_id, ownership_epoch)` and active
-//! stage sequence. Without attempt-bound lineage proof, solver profile data is
-//! withheld with `WarningCode::SourceUnverified`.
+//! at the top level, and accepted FEM step profiles (`accepted_step_profile.rs`)
+//! intentionally require `sample.trace.is_none()`. A closed solver profile
+//! sample is admitted ONLY when EITHER:
+//! 1. `sample.trace` explicitly proves membership in the pinned
+//!    `(run_id, attempt_id, ownership_epoch)` and active stage sequence, OR
+//! 2. `sample.trace.is_none()` AND process-local
+//!    `snapshot.accepted_projection_evidence.solver_profile_provenance`
+//!    (populated exclusively by `live_accepted_projection` from
+//!    `accepted_solver_profile::load_verified_projection`) proves the exact
+//!    `(run_id, attempt_id, ownership_epoch, active_stage)` and matches the
+//!    canonical content digest of `snapshot.solver_profile`.
+//! Without either attempt-bound lineage proof, solver profile data is withheld
+//! with `WarningCode::SourceUnverified`.
 
 use std::sync::Arc;
 
@@ -126,6 +133,54 @@ fn sample_proves_pinned_attempt(
         trace.trace_id.sample_sequence
     );
     trace.trace_id.value == expected_value
+}
+
+/// Verify that an accepted FEM step profile (`sample.trace == None`, as
+/// enforced by `accepted_step_profile::validate_snapshot`) carries matching
+/// process-local provenance populated by `live_accepted_projection` from
+/// `accepted_solver_profile::load_verified_projection` AND whose content digest
+/// still matches `snapshot.solver_profile`.
+fn accepted_projection_proves_pinned_attempt(
+    snapshot: &SessionStateResponse,
+    sample: &SolverProfileStepSampleResource,
+    run_id: &str,
+    attempt_pin: Option<(&str, u64)>,
+    active_stage_sequence: Option<u64>,
+    active_non_terminal_stage: Option<&str>,
+) -> bool {
+    if sample.span_step_count == 0 || sample.trace.is_some() {
+        return false;
+    }
+    let Some((attempt_id, ownership_epoch)) = attempt_pin else {
+        return false;
+    };
+    let Some(prov) = snapshot
+        .accepted_projection_evidence
+        .solver_profile_provenance
+        .as_ref()
+    else {
+        return false;
+    };
+    if prov.run_id != run_id
+        || prov.attempt_id != attempt_id
+        || prov.ownership_epoch != ownership_epoch
+    {
+        return false;
+    }
+    if let Some(expected_stage_seq) = active_stage_sequence {
+        if prov.stage_sequence != expected_stage_seq {
+            return false;
+        }
+    }
+    if let Some(expected_stage_id) = active_non_terminal_stage {
+        if prov.step_id != expected_stage_id {
+            return false;
+        }
+    }
+    crate::live_accepted_projection::profile_content_identity(&snapshot.solver_profile)
+        .ok()
+        .as_deref()
+        == Some(prov.profile_content_sha256.as_str())
 }
 
 /// Verify that live publisher diagnostics belong to this pinned live session,
@@ -249,7 +304,9 @@ fn extract_stage_timings(sample: &SolverProfileStepSampleResource) -> Option<Sta
         exchange_ms: phase_duration_ms(sample, &["exchange"]),
         demag_ms: phase_duration_ms(sample, &["demag_total", "demag"]),
         local_fields_ms: phase_duration_ms(sample, &["local_terms", "local_fields"]),
-        integrator_ms: phase_duration_ms(sample, &["rhs_total", "integrator"]),
+        rhs_ms: phase_duration_ms(sample, &["rhs_total"]),
+        // Never map `"rhs_total"` (`stats.rhs_wall_time_ns`) to `integrator_ms` (R16).
+        integrator_ms: phase_duration_ms(sample, &["integrator"]),
         publish_ms: phase_duration_ms(sample, &["publisher_replace", "publish"]),
     };
 
@@ -257,6 +314,7 @@ fn extract_stage_timings(sample: &SolverProfileStepSampleResource) -> Option<Sta
         || timings.exchange_ms.is_some()
         || timings.demag_ms.is_some()
         || timings.local_fields_ms.is_some()
+        || timings.rhs_ms.is_some()
         || timings.integrator_ms.is_some()
         || timings.publish_ms.is_some()
     {
@@ -313,6 +371,13 @@ pub(crate) fn summarize_performance(
             attempt_pin,
             study_identity_present,
             active_stage_seq,
+        ) || accepted_projection_proves_pinned_attempt(
+            snapshot,
+            sample,
+            run_id,
+            attempt_pin,
+            active_stage_seq,
+            active_non_terminal_stage,
         )
     });
     let has_unverified_solver_data = (latest_closed_sample.is_some()

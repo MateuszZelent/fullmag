@@ -27,19 +27,20 @@ use fullmag_authoring::{
 use fullmag_ir::{
     AbsorbingBoundaryFaceIR, AbsorbingBoundaryFrameIR, AbsorbingBoundaryIR,
     AbsorbingBoundaryLayerIR, AbsorbingBoundaryLayersIR, AbsorbingBoundaryProfileIR,
-    ConstraintActivationIR, ElasticKinematicsIR, EmptySelectionPolicyIR,
-    FiniteStrainConstitutiveModelIR, FrozenReferencePolicyIR, FrozenSpinsIR,
-    InactiveSelectionPolicyIR, MagnetizationConstraintIR, MechanicalDampingIR,
-    ObjectElasticityModuleIR, ObjectPiezoelectricModuleIR, SelectionExprIR,
-    SelectionMembershipPolicyIR, SpatialAbsorbingGeometryIR, SpatialAbsorbingLayerIR,
-    StiffnessTensorIR, FROZEN_SPINS_SCHEMA_VERSION,
+    CartesianComponentIR, ComparisonOpIR, ComparisonToleranceIR, ConstraintActivationIR,
+    ElasticKinematicsIR, EmptySelectionPolicyIR, FiniteStrainConstitutiveModelIR,
+    FrozenReferencePolicyIR, FrozenSpinsIR, InactiveSelectionPolicyIR, MagnetizationConstraintIR,
+    MechanicalDampingIR, ObjectElasticityModuleIR, ObjectPiezoelectricModuleIR,
+    SelectionDefinitionIR, SelectionExprIR, SelectionFrameIR, SelectionLimits,
+    SelectionMembershipPolicyIR, SelectionScalarExprIR, SpatialAbsorbingGeometryIR,
+    SpatialAbsorbingLayerIR, StiffnessTensorIR, FROZEN_SPINS_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 
 use crate::agent_control::auth::{ApprovedBinding, GrantStore, Secret};
 use crate::agent_control::model::{
-    get_model, get_model_at, summarize_model, ModelCursorStore, ModelPage,
-    MAX_MODEL_CURSORS_PER_GRANT, MODEL_CURSOR_TTL,
+    evaluate_selector_membership, get_model, get_model_at, summarize_model, ModelCursorStore,
+    ModelPage, TriStateMembership, MAX_MODEL_CURSORS_PER_GRANT, MODEL_CURSOR_TTL,
 };
 use crate::agent_control::script::{get_script, script_metadata};
 use crate::agent_control::session::get_session;
@@ -1564,4 +1565,402 @@ async fn script_state_is_not_disk_state() {
         .await,
         Err(ReadError::IntegrityMismatch { .. })
     ));
+}
+
+/// R14 regression: `FrozenSpins` selector evaluation uses sound conservative
+/// tri-state membership aligned with `fullmag-plan/src/selection/certificate.rs`
+/// and FEM shared-interface object membership. Compound selectors such as
+/// `(A or B) and not A` must NEVER attach `frozen_spins` to excluded object `A`,
+/// and negated/filtered/regional/cyclic selectors must never produce false positives.
+#[tokio::test]
+async fn frozen_spins_selector_tri_state_is_sound() {
+    let in_a = || SelectionExprIR::InObject {
+        object_id: "obj-A".to_string(),
+    };
+    let in_b = || SelectionExprIR::InObject {
+        object_id: "obj-B".to_string(),
+    };
+    let compare_x = || SelectionExprIR::Compare {
+        lhs: SelectionScalarExprIR::Coordinate {
+            component: CartesianComponentIR::X,
+            frame: SelectionFrameIR::World {},
+        },
+        op: ComparisonOpIR::Ge,
+        rhs: SelectionScalarExprIR::Constant { value: 0.0 },
+        tolerance: ComparisonToleranceIR::default(),
+    };
+
+    // 1. Exact review counterexample: `(A or B) and not A`.
+    let a_or_b_and_not_a = SelectionExprIR::And {
+        expressions: vec![
+            SelectionExprIR::Or {
+                expressions: vec![in_a(), in_b()],
+            },
+            SelectionExprIR::Not {
+                expression: Box::new(in_a()),
+            },
+        ],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&a_or_b_and_not_a, &[], "obj-A"),
+        TriStateMembership::ConfirmedExcluded,
+        "(A or B) and not A must provably exclude A"
+    );
+    assert_eq!(
+        evaluate_selector_membership(&a_or_b_and_not_a, &[], "obj-B"),
+        TriStateMembership::Unknown,
+        "(A or B) and not A depends on overlap and active_mask on B"
+    );
+
+    // 2. Direct, union, intersection, and negation semantics.
+    assert_eq!(
+        evaluate_selector_membership(&in_a(), &[], "obj-A"),
+        TriStateMembership::ConfirmedMember
+    );
+    assert_eq!(
+        evaluate_selector_membership(&in_a(), &[], "obj-B"),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Not {
+                expression: Box::new(in_a()),
+            },
+            &[],
+            "obj-A",
+        ),
+        TriStateMembership::ConfirmedExcluded
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Not {
+                expression: Box::new(in_a()),
+            },
+            &[],
+            "obj-B",
+        ),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Not {
+                expression: Box::new(SelectionExprIR::Not {
+                    expression: Box::new(in_a()),
+                }),
+            },
+            &[],
+            "obj-A",
+        ),
+        TriStateMembership::Unknown,
+        "Not(Not(A)) intersects with domain.active_mask in certificate.rs"
+    );
+
+    let union_ab = SelectionExprIR::Or {
+        expressions: vec![in_a(), in_b()],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&union_ab, &[], "obj-A"),
+        TriStateMembership::ConfirmedMember
+    );
+    assert_eq!(
+        evaluate_selector_membership(&union_ab, &[], "obj-B"),
+        TriStateMembership::ConfirmedMember
+    );
+    assert_eq!(
+        evaluate_selector_membership(&union_ab, &[], "obj-C"),
+        TriStateMembership::Unknown
+    );
+
+    let and_ab = SelectionExprIR::And {
+        expressions: vec![in_a(), in_b()],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&and_ab, &[], "obj-A"),
+        TriStateMembership::Unknown
+    );
+    let and_aa = SelectionExprIR::And {
+        expressions: vec![in_a(), in_a()],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&and_aa, &[], "obj-A"),
+        TriStateMembership::ConfirmedMember
+    );
+    let and_a_not_a = SelectionExprIR::And {
+        expressions: vec![
+            in_a(),
+            SelectionExprIR::Not {
+                expression: Box::new(in_a()),
+            },
+        ],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&and_a_not_a, &[], "obj-A"),
+        TriStateMembership::ConfirmedExcluded
+    );
+
+    // 3. Xor semantics (including FEM shared-interface soundness).
+    let xor_aa = SelectionExprIR::Xor {
+        expressions: vec![in_a(), in_a()],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&xor_aa, &[], "obj-A"),
+        TriStateMembership::ConfirmedExcluded
+    );
+    let xor_a_not_a = SelectionExprIR::Xor {
+        expressions: vec![
+            in_a(),
+            SelectionExprIR::Not {
+                expression: Box::new(in_a()),
+            },
+        ],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&xor_a_not_a, &[], "obj-A"),
+        TriStateMembership::ConfirmedMember
+    );
+    let xor_ab = SelectionExprIR::Xor {
+        expressions: vec![in_a(), in_b()],
+    };
+    assert_eq!(
+        evaluate_selector_membership(&xor_ab, &[], "obj-A"),
+        TriStateMembership::Unknown
+    );
+
+    // 4. Predicates, subregions, and empty combinators.
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::And {
+                expressions: vec![in_a(), compare_x()],
+            },
+            &[],
+            "obj-A",
+        ),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Or {
+                expressions: vec![in_a(), compare_x()],
+            },
+            &[],
+            "obj-A",
+        ),
+        TriStateMembership::ConfirmedMember
+    );
+    let in_region_a = SelectionExprIR::InRegion {
+        object_id: "obj-A".to_string(),
+        region_id: "edge".to_string(),
+    };
+    assert_eq!(
+        evaluate_selector_membership(&in_region_a, &[], "obj-A"),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::And {
+                expressions: vec![
+                    in_region_a,
+                    SelectionExprIR::Not {
+                        expression: Box::new(in_a()),
+                    },
+                ],
+            },
+            &[],
+            "obj-A",
+        ),
+        TriStateMembership::ConfirmedExcluded
+    );
+    assert_eq!(
+        evaluate_selector_membership(&SelectionExprIR::And { expressions: vec![] }, &[], "obj-A"),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(&SelectionExprIR::Or { expressions: vec![] }, &[], "obj-A"),
+        TriStateMembership::ConfirmedExcluded
+    );
+    assert_eq!(
+        evaluate_selector_membership(&SelectionExprIR::Xor { expressions: vec![] }, &[], "obj-A"),
+        TriStateMembership::ConfirmedExcluded
+    );
+
+    // 5. Named references, cycles, missing refs, and depth bounds.
+    let defs = vec![
+        SelectionDefinitionIR::new("sel-a", in_a()),
+        SelectionDefinitionIR::new(
+            "sel-not-a",
+            SelectionExprIR::Not {
+                expression: Box::new(SelectionExprIR::Ref {
+                    selection_id: "sel-a".to_string(),
+                }),
+            },
+        ),
+        SelectionDefinitionIR::new(
+            "sel-cycle",
+            SelectionExprIR::Ref {
+                selection_id: "sel-cycle".to_string(),
+            },
+        ),
+    ];
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Ref {
+                selection_id: "sel-a".to_string(),
+            },
+            &defs,
+            "obj-A",
+        ),
+        TriStateMembership::ConfirmedMember
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::And {
+                expressions: vec![
+                    SelectionExprIR::Ref {
+                        selection_id: "sel-a".to_string(),
+                    },
+                    SelectionExprIR::Ref {
+                        selection_id: "sel-not-a".to_string(),
+                    },
+                ],
+            },
+            &defs,
+            "obj-A",
+        ),
+        TriStateMembership::ConfirmedExcluded
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Ref {
+                selection_id: "sel-cycle".to_string(),
+            },
+            &defs,
+            "obj-A",
+        ),
+        TriStateMembership::Unknown
+    );
+    assert_eq!(
+        evaluate_selector_membership(
+            &SelectionExprIR::Ref {
+                selection_id: "sel-missing".to_string(),
+            },
+            &defs,
+            "obj-A",
+        ),
+        TriStateMembership::Unknown
+    );
+
+    // Deeply nested expression exceeding SelectionLimits::default().max_depth degrades cleanly to Unknown.
+    let mut deep = in_a();
+    for _ in 0..=(SelectionLimits::default().max_depth + 4) {
+        deep = SelectionExprIR::Or {
+            expressions: vec![deep],
+        };
+    }
+    assert_eq!(
+        evaluate_selector_membership(&deep, &[], "obj-A"),
+        TriStateMembership::Unknown
+    );
+
+    // 6. End-to-end `summarize_model` verification on a SceneDocument:
+    //    - Constraint 1: `(obj-02 or obj-04) and not obj-02` -> must NOT attach to obj-02 (or obj-04).
+    //    - Constraint 2: `obj-01 or obj-04` -> MUST attach to both obj-01 and obj-04.
+    let mut snap = make_cold_snapshot("sess-tri-state", "/secret/tri.py", 1_700_000_300_000).await;
+    let mut scene = build_rich_test_scene(21);
+    scene.magnetization_constraints.clear();
+    scene.selections = vec![SelectionDefinitionIR::new(
+        "either_02_or_04",
+        SelectionExprIR::Or {
+            expressions: vec![
+                SelectionExprIR::InObject {
+                    object_id: "obj-02".to_string(),
+                },
+                SelectionExprIR::InObject {
+                    object_id: "obj-04".to_string(),
+                },
+            ],
+        },
+    )];
+    scene
+        .magnetization_constraints
+        .push(MagnetizationConstraintIR::FrozenSpins(FrozenSpinsIR {
+            schema_version: FROZEN_SPINS_SCHEMA_VERSION.to_string(),
+            id: "exclude-obj-02-via-and-not".to_string(),
+            name: "SECRET_EXCLUDE".to_string(),
+            enabled: true,
+            selector: SelectionExprIR::And {
+                expressions: vec![
+                    SelectionExprIR::Ref {
+                        selection_id: "either_02_or_04".to_string(),
+                    },
+                    SelectionExprIR::Not {
+                        expression: Box::new(SelectionExprIR::InObject {
+                            object_id: "obj-02".to_string(),
+                        }),
+                    },
+                ],
+            },
+            reference: FrozenReferencePolicyIR::InitialState {},
+            membership: SelectionMembershipPolicyIR::Static {},
+            activation: ConstraintActivationIR::AllStages {},
+            empty_selection: EmptySelectionPolicyIR::Error,
+            inactive_selection: InactiveSelectionPolicyIR::WarnAndIntersect,
+        }));
+    scene
+        .magnetization_constraints
+        .push(MagnetizationConstraintIR::FrozenSpins(FrozenSpinsIR {
+            schema_version: FROZEN_SPINS_SCHEMA_VERSION.to_string(),
+            id: "union-01-04".to_string(),
+            name: "SECRET_UNION".to_string(),
+            enabled: true,
+            selector: SelectionExprIR::Or {
+                expressions: vec![
+                    SelectionExprIR::InObject {
+                        object_id: "obj-01".to_string(),
+                    },
+                    SelectionExprIR::InObject {
+                        object_id: "obj-04".to_string(),
+                    },
+                ],
+            },
+            reference: FrozenReferencePolicyIR::InitialState {},
+            membership: SelectionMembershipPolicyIR::Static {},
+            activation: ConstraintActivationIR::AllStages {},
+            empty_selection: EmptySelectionPolicyIR::Error,
+            inactive_selection: InactiveSelectionPolicyIR::WarnAndIntersect,
+        }));
+    snap.scene_document = Some(scene);
+
+    let summary = summarize_model(
+        &snap,
+        ModelPage {
+            object_id: None,
+            offset: 0,
+            limit: 10,
+        },
+    );
+    let modules_by_id: BTreeMap<&str, &[String]> = summary
+        .objects
+        .iter()
+        .map(|obj| (obj.object_id.as_str(), obj.physics_modules.as_slice()))
+        .collect();
+    assert!(
+        modules_by_id["obj-01"].iter().any(|m| m == "frozen_spins"),
+        "union selector must attach frozen_spins to obj-01"
+    );
+    assert!(
+        !modules_by_id["obj-02"].iter().any(|m| m == "frozen_spins"),
+        "(obj-02 or obj-04) and not obj-02 must NEVER attach frozen_spins to obj-02"
+    );
+    assert!(
+        !modules_by_id["obj-03"].iter().any(|m| m == "frozen_spins"),
+        "elastic obj-03 must not receive frozen_spins"
+    );
+    assert!(
+        modules_by_id["obj-04"].iter().any(|m| m == "frozen_spins"),
+        "union selector must attach frozen_spins to obj-04"
+    );
+    assert!(
+        !modules_by_id["obj-05"].iter().any(|m| m == "frozen_spins"),
+        "spacer obj-05 must not receive frozen_spins"
+    );
 }

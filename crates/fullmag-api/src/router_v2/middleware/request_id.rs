@@ -11,7 +11,9 @@ pub(crate) fn resolve_request_id(headers: &HeaderMap) -> String {
     headers
         .get(HEADER_NAME)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_string())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| format!("fm-{}", uuid::Uuid::new_v4()))
 }
 

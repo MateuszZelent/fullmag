@@ -382,6 +382,8 @@ struct ProjectionCursor {
     artifact_revision: Option<u64>,
     status: &'static str,
     solver_profile_identity: Option<String>,
+    solver_profile_provenance_key: Option<(String, String, u64, u64)>,
+    active_limit_approval: Option<crate::types::ActiveLimitApprovalState>,
     latest_output_identity: Option<String>,
     latest_state_order: Option<usize>,
     live_observation_identity: Option<String>,
@@ -429,6 +431,16 @@ impl CompletedModalEigenProjection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcceptedSolverProfileMeta {
+    run_id: String,
+    task_id: String,
+    step_id: String,
+    stage_sequence: u64,
+    attempt_id: String,
+    ownership_epoch: u64,
+}
+
 #[derive(Debug, Clone)]
 struct DurableProjection {
     preparation_key: Option<preparation_failure::FailureKey>,
@@ -450,6 +462,9 @@ struct DurableProjection {
     hysteresis_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
     accepted_runtime_mode: Option<fullmag_ir::ExecutionMode>,
+    accepted_execution_proof: Option<crate::types::AcceptedExecutionProof>,
+    launcher_device_override: Option<crate::types::LauncherDeviceOverrideProvenance>,
+    active_limit_approval: Option<crate::types::ActiveLimitApprovalState>,
     command_id: Option<String>,
     recovered_compute: Option<crate::types::TrackedCommandRecord>,
     pending_failure: Option<(String, String)>,
@@ -472,6 +487,7 @@ struct DurableProjection {
     live_modal_progress_identity: Option<String>,
     live_modal_progress_sequence: Option<u64>,
     solver_profile: Option<crate::schemas::diagnostics::SolverProfileResource>,
+    solver_profile_meta: Option<AcceptedSolverProfileMeta>,
     stage_execution: crate::types::StageExecutionState,
     stage_journal_details: StageJournalDetailsCache,
     stage_journal_pending: bool,
@@ -1019,6 +1035,7 @@ async fn poll_once(
     .await;
     let expected = context.clone();
     let previous_cursor = cursor.clone();
+    let workspace_db_override = state.workspace_db_path_override.clone();
     let mut cached_study = study_cache.take();
     let (load_result, cached_study) = observe_projection_phase("durable_load", tokio::task::spawn_blocking(move || {
         let projection = load_durable_projection_for_poll(
@@ -1026,6 +1043,7 @@ async fn poll_once(
             &expected,
             previous_cursor.as_ref(),
             &mut cached_study,
+            workspace_db_override.as_deref(),
         );
         (projection, cached_study)
     }))
@@ -1064,6 +1082,15 @@ async fn poll_once(
         artifact_revision: projection.artifact_catalog_revision,
         status: projection.status,
         solver_profile_identity: projection.solver_profile.as_ref().map(profile_content_identity).transpose()?,
+        solver_profile_provenance_key: projection.solver_profile_meta.as_ref().map(|meta| {
+            (
+                meta.task_id.clone(),
+                meta.attempt_id.clone(),
+                meta.ownership_epoch,
+                meta.stage_sequence,
+            )
+        }),
+        active_limit_approval: projection.active_limit_approval.clone(),
         latest_state_order: projection.latest_state_order,
         latest_output_identity: projection.latest_output_identity.clone(),
         live_observation_identity: projection.live_observation_identity.clone(),
@@ -1138,6 +1165,27 @@ async fn poll_once(
         }
     };
     if let Some((capabilities, mode)) = running_capabilities {
+        if let Some(observation) = projection.preferred_live_observation() {
+            if observation
+                .header
+                .stats
+                .as_ref()
+                .is_some_and(|stats| stats.kind.is_physical_observation())
+            {
+                projection.accepted_execution_proof =
+                    build_accepted_execution_proof_from_capabilities(
+                        &context.run_id,
+                        &observation.header.task_id,
+                        &observation.header.step_id,
+                        &observation.header.attempt_id,
+                        observation.header.ownership_epoch,
+                        &capabilities,
+                        mode,
+                        None,
+                        "accepted_live_observation",
+                    );
+            }
+        }
         projection.accepted_runtime_capabilities = Some(capabilities);
         projection.accepted_runtime_mode = Some(mode);
     }
@@ -1179,8 +1227,38 @@ async fn poll_once(
                             output,
                         )
                     });
-                if projection.accepted_runtime_capabilities.is_some() {
-                    projection.accepted_runtime_mode = Some(prepared.execution_plan.common.execution_mode);
+                if let Some(capabilities) = projection.accepted_runtime_capabilities.as_ref() {
+                    let mode = prepared.execution_plan.common.execution_mode;
+                    projection.accepted_runtime_mode = Some(mode);
+                    projection.accepted_execution_proof =
+                        build_accepted_execution_proof_from_capabilities(
+                            &context.run_id,
+                            &output.task_id,
+                            &output.step_id,
+                            &output.attempt_id,
+                            output.ownership_epoch,
+                            capabilities,
+                            mode,
+                            extract_device_identity_from_provenance(&state_output.provenance),
+                            "accepted_terminal_state_provenance",
+                        );
+                }
+            }
+        }
+        if projection.accepted_execution_proof.is_none() {
+            if let Some((stats, identity)) = projection.terminal_stats.as_ref() {
+                if stats.kind.is_physical_observation() {
+                    projection.accepted_execution_proof =
+                        Some(crate::types::AcceptedExecutionProof {
+                            run_id: identity.run_id.clone(),
+                            task_id: identity.task_id.clone(),
+                            step_id: identity.step_id.clone(),
+                            attempt_id: identity.attempt_id.clone(),
+                            ownership_epoch: identity.ownership_epoch,
+                            solve_started: true,
+                            executed_lane: None,
+                            proof_source: "accepted_terminal_scalar".to_string(),
+                        });
                 }
             }
         }
@@ -1273,6 +1351,7 @@ fn load_durable_projection_for_poll(
     context: &ProjectionContext,
     previous_cursor: Option<&ProjectionCursor>,
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
+    workspace_db_override: Option<&std::path::Path>,
 ) -> Result<(Option<DurableProjection>, Option<Option<String>>), ApiError> {
     let mut observed_solutions_rev = None;
     let projection = load_durable_projection_with_journal_and_revision(
@@ -1282,6 +1361,7 @@ fn load_durable_projection_for_poll(
         study_cache,
         &mut load_stage_journal_details,
         Some(&mut observed_solutions_rev),
+        workspace_db_override,
     )?;
     Ok((projection, observed_solutions_rev))
 }
@@ -1343,6 +1423,7 @@ fn load_durable_projection_with_journal(
         study_cache,
         journal_loader,
         None,
+        None,
     )
 }
 
@@ -1353,6 +1434,7 @@ fn load_durable_projection_with_journal_and_revision(
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     journal_loader: &mut StageJournalLoader<'_>,
     mut observed_solutions_rev: Option<&mut Option<Option<String>>>,
+    workspace_db_override: Option<&std::path::Path>,
 ) -> Result<Option<DurableProjection>, ApiError> {
     let store = Arc::new(fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
         ApiError::with_status_and_code(
@@ -1549,12 +1631,53 @@ fn load_durable_projection_with_journal_and_revision(
             && cursor.live_modal_progress_identity.is_none()
             && cursor.live_modal_progress_sequence.is_none()
     });
+    let active_limit_approval = if !terminal_status {
+        match fullmag_application::RunId::parse(context.run_id.clone()) {
+            Ok(parsed_run_id) => run_catalog
+                .tasks
+                .iter()
+                .filter(|task| {
+                    matches!(
+                        task.lifecycle,
+                        fullmag_session::FmsTaskLifecycle::Preparing
+                            | fullmag_session::FmsTaskLifecycle::Running
+                            | fullmag_session::FmsTaskLifecycle::Stopping
+                    )
+                })
+                .find_map(|task| {
+                    let (Some(attempt_id), Some(ownership_epoch)) =
+                        (task.attempt_id.as_deref(), task.ownership_epoch)
+                    else {
+                        return None;
+                    };
+                    crate::resource_limit_approval::find_active_preflight_limit_approval_for_store(
+                        &store,
+                        workspace_db_override,
+                        &context.session_id,
+                        &parsed_run_id,
+                        &task.task_id,
+                        attempt_id,
+                        ownership_epoch,
+                    )
+                    .ok()
+                    .flatten()
+                }),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let limit_approval_changed = previous_cursor
+        .filter(|cursor| cursor_matches_context(cursor, context))
+        .is_some_and(|cursor| cursor.active_limit_approval != active_limit_approval);
     if !first_failure_candidate
-        && durable_unchanged && !preparation_changed && previous_journal_pending && !stage_journal_attempted
+        && durable_unchanged && !preparation_changed && !limit_approval_changed
+        && previous_journal_pending && !stage_journal_attempted
         && !has_active_task && previous_live_observation_is_empty {
         return Ok(None);
     }
-    if !first_failure_candidate && durable_unchanged && !preparation_changed && !previous_journal_pending
+    if !first_failure_candidate && durable_unchanged && !preparation_changed
+        && !limit_approval_changed && !previous_journal_pending
         && !has_active_task && previous_live_observation_is_empty {
         // RunIntent, catalog identities, lifecycle, start gate, and current
         // session binding were freshly checked above. With no active attempt
@@ -1824,9 +1947,10 @@ fn load_durable_projection_with_journal_and_revision(
             || cursor.live_modal_progress_identity != live_modal_progress_identity
             || cursor.live_modal_progress_sequence != live_modal_progress_sequence
     });
-    if !durable_changed && !preparation_changed && !live_changed {
+    if !durable_changed && !preparation_changed && !live_changed && !limit_approval_changed {
         // Keep the bounded sidecar header fresh, but do not decode CAS outputs
-        // or rebuild the read model until a durable or live sequence changes.
+        // or rebuild the read model until a durable, live, or limit-approval
+        // sequence changes.
         return Ok(None);
     }
     let modal_eigen_root = if modal_output_identity_changed && matches!(status, "completed" | "failed") {
@@ -2029,20 +2153,43 @@ fn load_durable_projection_with_journal_and_revision(
     } else {
         None
     };
-    let solver_profile = if intent.specification.pointer("/parameters/solver_profile").is_some() {
+    let launcher_device_override = launcher_device_override_from_catalog(&accepted.catalog);
+    let (solver_profile, solver_profile_meta) = if intent.specification.pointer("/parameters/solver_profile").is_some() {
         let profile_specification: fullmag_application::RunSpecification = serde_json::from_value(intent.specification.clone())
             .map_err(|error| ApiError::conflict(format!("invalid accepted profile RunSpec: {error}")))?;
-        crate::accepted_solver_profile::load_projection(&store, &profile_specification, &run_catalog.tasks)
-            .and_then(|profile| profile.map(|profile| {
-                let mut resource: crate::schemas::diagnostics::SolverProfileResource =
-                    serde_json::from_value(serde_json::to_value(profile)?)?;
-                for sample in &mut resource.operation_samples {
-                    sample.execution_config = Some(resource.config.clone());
-                }
-                Ok::<_, anyhow::Error>(resource)
-            }).transpose())
-            .map_err(|error| ApiError::conflict(format!("invalid accepted solver diagnostics: {error:#}")))?
-    } else { None };
+        match crate::accepted_solver_profile::load_verified_projection(
+            &store,
+            &profile_specification,
+            &run_catalog.tasks,
+        )
+        .and_then(|verified| {
+            verified
+                .map(|verified| {
+                    let mut resource: crate::schemas::diagnostics::SolverProfileResource =
+                        serde_json::from_value(serde_json::to_value(verified.profile)?)?;
+                    for sample in &mut resource.operation_samples {
+                        sample.execution_config = Some(resource.config.clone());
+                    }
+                    let meta = AcceptedSolverProfileMeta {
+                        run_id: verified.run_id,
+                        task_id: verified.task_id,
+                        step_id: verified.step_id,
+                        stage_sequence: verified.stage_sequence,
+                        attempt_id: verified.attempt_id,
+                        ownership_epoch: verified.ownership_epoch,
+                    };
+                    Ok::<_, anyhow::Error>((resource, meta))
+                })
+                .transpose()
+        })
+        .map_err(|error| ApiError::conflict(format!("invalid accepted solver diagnostics: {error:#}")))?
+        {
+            Some((resource, meta)) => (Some(resource), Some(meta)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let recovered_modal_solution_set_id = modal_eigen_root
         .as_ref()
         .and_then(|modal| modal.recovery_solution_set_id.clone())
@@ -2072,6 +2219,7 @@ fn load_durable_projection_with_journal_and_revision(
         pending_stages,
         requested_device: specification.requested_execution.device.clone(),
         solver_profile,
+        solver_profile_meta,
         run_catalog_revision: run_catalog.revision,
         artifact_catalog_revision,
         terminal_without_outputs,
@@ -2084,6 +2232,9 @@ fn load_durable_projection_with_journal_and_revision(
         hysteresis_root,
         accepted_runtime_capabilities: None,
         accepted_runtime_mode: None,
+        accepted_execution_proof: None,
+        launcher_device_override,
+        active_limit_approval,
         command_id,
         recovered_compute,
         pending_failure,
@@ -5829,12 +5980,157 @@ fn ensure_projection_context(
     Ok(())
 }
 
-fn profile_content_identity(profile: &crate::schemas::diagnostics::SolverProfileResource) -> Result<String, ApiError> {
+pub(crate) fn profile_content_identity(profile: &crate::schemas::diagnostics::SolverProfileResource) -> Result<String, ApiError> {
     let mut value = serde_json::to_value(profile)
         .map_err(|error| ApiError::internal(format!("serialize operation diagnostics identity: {error}")))?;
     value.as_object_mut().ok_or_else(|| ApiError::internal("solver profile resource must be an object"))?
         .remove("revision");
     Ok(fullmag_session::canonical_json_sha256(&value))
+}
+
+/// Extract canonical `runtime_device_override` (`source == "managed_launcher"`)
+/// provenance from one `ProblemIR` (R12).
+pub(crate) fn launcher_device_override_from_problem(
+    problem: &fullmag_ir::ProblemIR,
+) -> crate::types::LauncherDeviceOverrideProvenance {
+    if let Some(obj) = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_device_override")
+        .and_then(Value::as_object)
+    {
+        let source = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let device = obj
+            .get("device")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty());
+        if source == Some("managed_launcher") {
+            return crate::types::LauncherDeviceOverrideProvenance {
+                overridden: true,
+                device: device.map(str::to_owned),
+                source: Some("managed_launcher".to_string()),
+            };
+        }
+    }
+    crate::types::LauncherDeviceOverrideProvenance {
+        overridden: false,
+        device: None,
+        source: None,
+    }
+}
+
+fn launcher_device_override_from_catalog(
+    catalog: &fullmag_plan::StudyProblemCatalog,
+) -> Option<crate::types::LauncherDeviceOverrideProvenance> {
+    if catalog.entries().is_empty() {
+        return None;
+    }
+    for entry in catalog.entries() {
+        let prov = launcher_device_override_from_problem(entry.problem());
+        if prov.overridden {
+            return Some(prov);
+        }
+    }
+    Some(crate::types::LauncherDeviceOverrideProvenance {
+        overridden: false,
+        device: None,
+        source: None,
+    })
+}
+
+fn extract_device_identity_from_provenance(provenance: &Value) -> Option<String> {
+    for key in ["device_identity", "device_id", "cuda_device_id"] {
+        if let Some(raw) = provenance.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && fullmag_application::agent_control::validate_domain_id(
+                    trimmed,
+                    "device_identity",
+                )
+                .is_ok()
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Build an attempt-bound `AcceptedExecutionProof` from validated worker
+/// capabilities and execution mode (R11).
+pub(crate) fn build_accepted_execution_proof_from_capabilities(
+    run_id: &str,
+    task_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+    ownership_epoch: u64,
+    capabilities: &fullmag_runner::BackendCapabilities,
+    mode: fullmag_ir::ExecutionMode,
+    device_identity: Option<String>,
+    proof_source: &str,
+) -> Option<crate::types::AcceptedExecutionProof> {
+    let registry = capabilities.resolved_quantity_registry.as_ref()?;
+    if registry.source != fullmag_runner::QuantityProviderRegistrySource::ResolvedPlan {
+        return None;
+    }
+    let (backend, device) = match capabilities.engine_id {
+        fullmag_runner::RuntimeEngineId::FdmCpuReference
+        | fullmag_runner::RuntimeEngineId::FdmCpuNativeHpc => ("fdm", "cpu"),
+        fullmag_runner::RuntimeEngineId::FdmCuda => ("fdm", "gpu"),
+        fullmag_runner::RuntimeEngineId::FemCpuNative => ("fem", "cpu"),
+        fullmag_runner::RuntimeEngineId::FemNativeGpu => ("fem", "gpu"),
+        _ => return None,
+    };
+    let mode_str = match mode {
+        fullmag_ir::ExecutionMode::Strict => "strict",
+        fullmag_ir::ExecutionMode::Extended => "extended",
+        fullmag_ir::ExecutionMode::Hybrid => "hybrid",
+    };
+    Some(crate::types::AcceptedExecutionProof {
+        run_id: run_id.to_owned(),
+        task_id: task_id.to_owned(),
+        step_id: step_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        ownership_epoch,
+        solve_started: true,
+        executed_lane: Some(crate::types::AcceptedExecutedLaneProof {
+            backend: backend.to_owned(),
+            device: device.to_owned(),
+            precision: registry.precision.clone(),
+            mode: mode_str.to_owned(),
+            engine_id: capabilities.engine_id.as_str().to_owned(),
+            device_identity,
+        }),
+        proof_source: proof_source.to_owned(),
+    })
+}
+
+/// Build process-local provenance binding an accepted `SolverProfileResource`
+/// (including FEM step profiles with `sample.trace == None`) to its verified
+/// attempt identity and canonical content digest (B08).
+pub(crate) fn build_accepted_solver_profile_provenance(
+    profile: &crate::schemas::diagnostics::SolverProfileResource,
+    run_id: &str,
+    task_id: &str,
+    step_id: &str,
+    stage_sequence: u64,
+    attempt_id: &str,
+    ownership_epoch: u64,
+) -> Result<crate::types::AcceptedSolverProfileProvenance, ApiError> {
+    Ok(crate::types::AcceptedSolverProfileProvenance {
+        run_id: run_id.to_owned(),
+        task_id: task_id.to_owned(),
+        step_id: step_id.to_owned(),
+        stage_sequence,
+        attempt_id: attempt_id.to_owned(),
+        ownership_epoch,
+        profile_content_sha256: profile_content_identity(profile)?,
+    })
 }
 
 fn replace_operation_profile(
@@ -6068,13 +6364,78 @@ async fn apply_projection(
         next.solver_profile.revision = next.solver_profile.revision.wrapping_add(1);
         true
     } else { false };
+    let next_profile_provenance = if projection.solver_profile.is_some()
+        && next.solver_profile.config.enabled
+    {
+        projection
+            .solver_profile_meta
+            .as_ref()
+            .map(|meta| {
+                build_accepted_solver_profile_provenance(
+                    &next.solver_profile,
+                    &meta.run_id,
+                    &meta.task_id,
+                    &meta.step_id,
+                    meta.stage_sequence,
+                    &meta.attempt_id,
+                    meta.ownership_epoch,
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut changed = profile_changed;
+    if next.accepted_projection_evidence.solver_profile_provenance != next_profile_provenance {
+        next.accepted_projection_evidence.solver_profile_provenance = next_profile_provenance;
+        changed = true;
+    }
+    if next.accepted_projection_evidence.launcher_device_override != projection.launcher_device_override {
+        next.accepted_projection_evidence.launcher_device_override = projection.launcher_device_override.clone();
+        changed = true;
+    }
+    let next_limit_approval = if matches!(projection.status, "completed" | "failed" | "cancelled") {
+        None
+    } else {
+        projection.active_limit_approval.clone()
+    };
+    if next.accepted_projection_evidence.active_limit_approval != next_limit_approval {
+        next.accepted_projection_evidence.active_limit_approval = next_limit_approval;
+        changed = true;
+    }
+    if let Some(incoming_proof) = projection.accepted_execution_proof.as_ref() {
+        let keep_stronger_existing = next
+            .accepted_projection_evidence
+            .execution_proof
+            .as_ref()
+            .is_some_and(|existing| {
+                existing.run_id == incoming_proof.run_id
+                    && existing.attempt_id == incoming_proof.attempt_id
+                    && existing.ownership_epoch == incoming_proof.ownership_epoch
+                    && existing.executed_lane.is_some()
+                    && incoming_proof.executed_lane.is_none()
+            });
+        if !keep_stronger_existing
+            && next.accepted_projection_evidence.execution_proof.as_ref() != Some(incoming_proof)
+        {
+            next.accepted_projection_evidence.execution_proof = Some(incoming_proof.clone());
+            changed = true;
+        }
+    } else if next
+        .accepted_projection_evidence
+        .execution_proof
+        .as_ref()
+        .is_some_and(|existing| existing.run_id != context.run_id)
+    {
+        next.accepted_projection_evidence.execution_proof = None;
+        changed = true;
+    }
     let previous_status = next.session.status.clone();
     let previous_fields_await_run =
         crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
     let terminal = matches!(projection.status, "completed" | "failed" | "cancelled");
     let run_just_finished = terminal
         && next.run.as_ref().is_some_and(|run| run.status != projection.status);
-    let mut changed = profile_changed;
     // A blank session can start on CPU and accept a GPU study later. Keep
     // the original request (including auto) separate from the worker lane.
     if next.session.requested_device != projection.requested_device {
@@ -7522,6 +7883,15 @@ mod tests {
             run_id: context.run_id.clone(), run_revision: projection.run_catalog_revision,
             artifact_revision: projection.artifact_catalog_revision, status: projection.status,
             solver_profile_identity: projection.solver_profile.as_ref().map(profile_content_identity).transpose().unwrap(),
+            solver_profile_provenance_key: projection.solver_profile_meta.as_ref().map(|meta| {
+                (
+                    meta.task_id.clone(),
+                    meta.attempt_id.clone(),
+                    meta.ownership_epoch,
+                    meta.stage_sequence,
+                )
+            }),
+            active_limit_approval: projection.active_limit_approval.clone(),
             latest_state_order: projection.latest_state_order,
             latest_output_identity: projection.latest_output_identity.clone(),
             live_observation_identity: projection.live_observation_identity.clone(),
@@ -10592,6 +10962,8 @@ mod tests {
             artifact_revision: Some(1),
             status: "running",
             solver_profile_identity: None,
+            solver_profile_provenance_key: None,
+            active_limit_approval: None,
             latest_output_identity: None,
             latest_state_order: None,
             live_observation_identity: None,

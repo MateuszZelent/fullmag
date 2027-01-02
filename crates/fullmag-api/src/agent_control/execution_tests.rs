@@ -643,7 +643,52 @@ async fn auto_and_launcher_override_survive() {
         sha256_bytes("gw-p06"),
     ));
 
-    // O05: Authored backend="auto", device="auto"; launcher overrode requested_device="gpu", requested_backend="fem".
+    // R12a: Authored != requested WITHOUT canonical `runtime_device_override` provenance
+    // MUST NOT guess `launcher_override = Some(true)` (stays `None`)!
+    let mut snap_no_prov = make_snapshot("sess-auto-no-prov").await;
+    attach_scene_with_execution(&mut snap_no_prov, 3, "auto", "auto", "double", "strict");
+    snap_no_prov.session.authored_requested_device = "auto".to_string();
+    snap_no_prov.session.requested_backend = "fem".to_string();
+    snap_no_prov.session.requested_device = "gpu".to_string();
+    snap_no_prov.session.requested_precision = "double".to_string();
+    snap_no_prov.session.requested_mode = "strict".to_string();
+    let (_, rc_no_prov, lr_no_prov) =
+        register_and_issue(&state, &grants, "sess-auto-no-prov", snap_no_prov).await;
+    let obs_no_prov = get_execution(&state, &grants, &rc_no_prov, &lr_no_prov)
+        .await
+        .expect("get_execution without override provenance");
+    let Some(ObservationData::Execution(exec_no_prov)) = obs_no_prov.data else {
+        panic!("expected ExecutionSummary");
+    };
+    assert_eq!(
+        exec_no_prov.requested.as_ref().unwrap().launcher_override,
+        None,
+        "authored != requested alone must NEVER guess launcher_override"
+    );
+
+    // R12b: Real ProblemIR from the canonical FEM fixture with canonical
+    // `runtime_device_override` (`source == "managed_launcher"`) projected
+    // through `launcher_device_override_from_problem` -> `launcher_override = Some(true)`!
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/runtime/accepted-fem-preparation-run-v2.json"
+    ))
+    .expect("canonical FEM fixture");
+    let catalog: fullmag_plan::StudyProblemCatalog =
+        serde_json::from_value(fixture["study_problem_catalog"].clone())
+            .expect("canonical study problem catalog");
+    let plain_problem = catalog.entries()[0].problem().clone();
+    let mut overridden_problem = plain_problem.clone();
+    overridden_problem
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_device_override".to_string(),
+            json!({ "device": "gpu", "source": "managed_launcher" }),
+        );
+    let override_prov =
+        crate::live_accepted_projection::launcher_device_override_from_problem(&overridden_problem);
+    assert!(override_prov.overridden);
+
     let mut snap = make_snapshot("sess-auto").await;
     attach_scene_with_execution(&mut snap, 3, "auto", "auto", "double", "strict");
     snap.session.authored_requested_device = "auto".to_string();
@@ -655,6 +700,7 @@ async fn auto_and_launcher_override_survive() {
     snap.session.resolved_device = Some("gpu".to_string());
     snap.session.resolved_precision = Some("double".to_string());
     snap.session.resolved_mode = Some("strict".to_string());
+    snap.accepted_projection_evidence.launcher_device_override = Some(override_prov);
     snap.session.resolved_fallback = Some(fullmag_runner::ResolvedFallback {
         occurred: true,
         original_engine: "fem_mfem_gpu_v1".to_string(),
@@ -692,8 +738,13 @@ async fn auto_and_launcher_override_survive() {
     let wire = serde_json::to_string(&exec).unwrap();
     assert!(!wire.contains("PRIVATE_FALLBACK_FREE_TEXT_MUST_NOT_LEAK"));
 
-    // Verify all 4 realizations (FDM CPU, FDM GPU, FEM CPU, FEM GPU) stay strictly distinct
+    // Verify all 4 realizations (FDM CPU, FDM GPU, FEM CPU, FEM GPU) stay strictly distinct,
+    // carry explicit `launcher_override = Some(false)` from canonical ProblemIR without override,
     // and never promote contract data into scientific qualification.
+    let no_override_prov =
+        crate::live_accepted_projection::launcher_device_override_from_problem(&plain_problem);
+    assert!(!no_override_prov.overridden);
+
     for (idx, (backend, device)) in [
         ("fdm", "cpu"),
         ("fdm", "gpu"),
@@ -713,6 +764,7 @@ async fn auto_and_launcher_override_survive() {
         s.session.resolved_device = Some(device.to_string());
         s.session.resolved_precision = Some("double".to_string());
         s.session.resolved_mode = Some("strict".to_string());
+        s.accepted_projection_evidence.launcher_device_override = Some(no_override_prov.clone());
 
         let (_, rc, lr) = register_and_issue(&state, &grants, &sid, s).await;
         let lane_obs = get_execution(&state, &grants, &rc, &lr)
@@ -728,6 +780,35 @@ async fn auto_and_launcher_override_survive() {
         assert_eq!(res.device, device);
         assert!(le.executed.is_none());
         assert_eq!(le.qualification.status, QualificationStatus::Unknown);
+    }
+}
+
+fn make_real_fdm_gpu_capabilities() -> fullmag_runner::BackendCapabilities {
+    fullmag_runner::BackendCapabilities {
+        engine_id: fullmag_runner::RuntimeEngineId::FdmCuda,
+        capability_profile_version: "test".to_string(),
+        supported_terms: Vec::new(),
+        term_scopes: std::collections::BTreeMap::new(),
+        feature_capabilities: std::collections::BTreeMap::new(),
+        supported_demag_realizations: Vec::new(),
+        preview_quantities: vec!["m".to_string()],
+        snapshot_quantities: Vec::new(),
+        scalar_outputs: vec!["E_total".to_string()],
+        resolved_quantity_registry: Some(
+            fullmag_runner::ResolvedQuantityProviderRegistry::from_resolved_plan(
+                "fdm_cuda",
+                "double",
+                ["m"],
+                ["E_total"],
+            ),
+        ),
+        approximate_operators: Vec::new(),
+        supports_frequency_response: false,
+        supports_coupled_magnetoelastic_quasistatic: false,
+        supports_coupled_magnetoelastic_elastodynamic: false,
+        supports_frequency_domain_elastodynamics: false,
+        supports_coupled_eigenmodes: false,
+        supports_lossy_fallback_override: false,
     }
 }
 
@@ -751,13 +832,14 @@ async fn wrong_attempt_is_rejected() {
         active_live_identity: Some(make_attempt("run-att-1", "att-2", 5)),
         series: None,
     });
-    // Proof belongs to STALE attempt att-1 / ownership_epoch=4 -> MUST BE REJECTED!
+    // R11: Synthetic metadata["execution_proof"] MUST BE IGNORED, AND a stale
+    // process-local AcceptedExecutionProof for att-1 / epoch=4 MUST BE REJECTED!
     snap.metadata = Some(
         json!({
             "execution_proof": {
                 "run_id": "run-att-1",
-                "attempt_id": "att-1",
-                "ownership_epoch": 4,
+                "attempt_id": "att-2",
+                "ownership_epoch": 5,
                 "solve_started": true,
                 "backend": "fdm",
                 "device": "gpu",
@@ -768,6 +850,18 @@ async fn wrong_attempt_is_rejected() {
         })
         .into(),
     );
+    snap.accepted_projection_evidence.execution_proof =
+        crate::live_accepted_projection::build_accepted_execution_proof_from_capabilities(
+            "run-att-1",
+            "task-1",
+            "relax-1",
+            "att-1",
+            4,
+            &make_real_fdm_gpu_capabilities(),
+            fullmag_ir::ExecutionMode::Strict,
+            Some("cuda:0".to_string()),
+            "accepted_live_observation",
+        );
     snap.stage_execution = Some(StageExecutionState {
         total_stages: 1,
         completed_stage_indexes: vec![],
@@ -801,7 +895,8 @@ async fn wrong_attempt_is_rejected() {
         Some(ReadError::AttemptChanged)
     );
 
-    // 2. Caller presenting right live_ref, but execution_proof belongs to att-1 -> executed MUST stay None!
+    // 2. Stale process-local proof (att-1) AND forged metadata["execution_proof"] (att-2)
+    // BOTH MUST FAIL CLOSED -> executed MUST stay None!
     let stale_proof_obs = get_execution(&state, &grants, &read_ctx, &live_ref)
         .await
         .expect("stale execution_proof yields Partial with executed=None");
@@ -816,25 +911,23 @@ async fn wrong_attempt_is_rejected() {
         .missing_evidence
         .contains(&WarningCode::ExecutionUnverified));
 
-    // 3. Matching attempt-bound proof for (run-att-1, att-2, epoch=5) -> executed=Some(...) + Available!
+    // 3. Matching real process-local proof for (run-att-1, att-2, epoch=5) -> executed=Some(...) + Available!
     {
         let mut guard = ctx.current_live_state.write().await;
-        guard.as_mut().unwrap().metadata = Some(
-            json!({
-                "execution_proof": {
-                    "run_id": "run-att-1",
-                    "attempt_id": "att-2",
-                    "ownership_epoch": 5,
-                    "solve_started": true,
-                    "backend": "fdm",
-                    "device": "gpu",
-                    "precision": "double",
-                    "mode": "strict",
-                    "device_identity": "cuda:0"
-                }
-            })
-            .into(),
-        );
+        let s = guard.as_mut().unwrap();
+        s.metadata = None;
+        s.accepted_projection_evidence.execution_proof =
+            crate::live_accepted_projection::build_accepted_execution_proof_from_capabilities(
+                "run-att-1",
+                "task-1",
+                "relax-1",
+                "att-2",
+                5,
+                &make_real_fdm_gpu_capabilities(),
+                fullmag_ir::ExecutionMode::Strict,
+                Some("cuda:0".to_string()),
+                "accepted_live_observation",
+            );
     }
     let verified_obs = get_execution(&state, &grants, &read_ctx, &live_ref)
         .await
@@ -854,5 +947,297 @@ async fn wrong_attempt_is_rejected() {
     assert_eq!(executed.device_identity.as_deref(), Some("cuda:0"));
     assert!(verified.evidence.solve_started_proof);
     assert!(verified.evidence.attempt_bound_proof);
+    assert_eq!(
+        verified.evidence.proof_source.as_deref(),
+        Some("accepted_live_observation")
+    );
     assert!(verified.evidence.missing_evidence.is_empty());
+}
+
+#[tokio::test]
+async fn completed_terminal_run_preserves_solve_started_proof() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p06-r11"),
+    ));
+
+    // Exact terminal transition state produced by `live_accepted_projection.rs:6367`:
+    // `accepted_live_identity` and `active_live_identity` are cleared to `None`,
+    // while `public_source` and `series` remain pinned to the final terminal attempt.
+    let mut snap = make_snapshot("sess-r11-terminal").await;
+    snap.run = Some(make_run("sess-r11-terminal", "run-r11", "completed"));
+    snap.session.resolved_backend = Some("fdm".to_string());
+    snap.session.resolved_device = Some("gpu".to_string());
+    snap.session.resolved_precision = Some("double".to_string());
+    snap.session.resolved_mode = Some("strict".to_string());
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 1,
+        completed_stage_indexes: vec![0],
+        stages: vec![serde_json::from_value(json!({
+            "stage_id": "relax-1",
+            "kind": "relax",
+            "status": "completed",
+            "completed_step": 42,
+            "reason": "torque",
+            "converged": true
+        }))
+        .unwrap()],
+        stage_statuses: vec![StageLifecycleState::Completed],
+        active_stage_index: None,
+        active_stage_kind: None,
+        runtime_state: RuntimeLifecycleState::Completed,
+    });
+    let row: ScalarRow = serde_json::from_value(json!({
+        "kind": "physical_observation",
+        "step": 42,
+        "time": 4.2e-11,
+        "solver_dt": 1.0e-12,
+        "mx": 1.0, "my": 0.0, "mz": 0.0,
+        "e_ex": 0.0, "e_demag": 0.0, "e_ext": 0.0, "e_total": 0.0,
+        "max_dm_dt": 1e2, "max_h_eff": 1e4, "max_h_demag": 1e3
+    }))
+    .unwrap();
+    snap.upsert_scalar_row_with_cache(row);
+    snap.scalar_revision = 3;
+
+    let (ctx, read_ctx, _) = register_and_issue(&state, &grants, "sess-r11-terminal", snap).await;
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        let id = make_attempt("run-r11", "att-r11", 2);
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(crate::schemas::scalars::ScalarObservationSource {
+                session_id: "sess-r11-terminal".to_string(),
+                run_id: "run-r11".to_string(),
+                request_scope_epoch: read_ctx.session_pin.request_scope_epoch.clone(),
+                source_step: 42,
+                scalar_revision: 3,
+            }),
+            accepted_live_identity: None,
+            active_live_identity: None,
+            series: Some(crate::types::CurrentScalarSeries {
+                identity: id,
+                row_revisions: vec![3],
+            }),
+        });
+    }
+    let live_ref = resolve_bound(&state, &grants, &read_ctx, None)
+        .await
+        .expect("bind terminal")
+        .live_ref;
+    assert_eq!(live_ref.attempt_id.as_deref(), Some("att-r11"));
+
+    // 1. Even with only terminal scalar series (no full executed lane proof yet),
+    // `solve_started_proof` MUST stay `true` (never regress to WorkerStartedSolveUnconfirmed).
+    let obs = get_execution(&state, &grants, &read_ctx, &live_ref)
+        .await
+        .expect("terminal execution observation");
+    let Some(ObservationData::Execution(exec)) = obs.data else {
+        panic!("expected ExecutionSummary");
+    };
+    assert!(exec.evidence.solve_started_proof);
+    assert_eq!(
+        exec.evidence.proof_source.as_deref(),
+        Some("accepted_terminal_scalar")
+    );
+    assert!(!exec
+        .evidence
+        .missing_evidence
+        .contains(&WarningCode::WorkerStartedSolveUnconfirmed));
+    assert!(exec.executed.is_none());
+
+    // 2. With terminal state provenance proof attached via real projection helper,
+    // `executed` is populated and `Availability::Available` is reached.
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        guard
+            .as_mut()
+            .unwrap()
+            .accepted_projection_evidence
+            .execution_proof =
+            crate::live_accepted_projection::build_accepted_execution_proof_from_capabilities(
+                "run-r11",
+                "task-1",
+                "relax-1",
+                "att-r11",
+                2,
+                &make_real_fdm_gpu_capabilities(),
+                fullmag_ir::ExecutionMode::Strict,
+                None,
+                "accepted_terminal_state_provenance",
+            );
+    }
+    let obs_proven = get_execution(&state, &grants, &read_ctx, &live_ref)
+        .await
+        .expect("terminal proven execution observation");
+    assert_eq!(obs_proven.availability, Availability::Available);
+    let Some(ObservationData::Execution(exec_proven)) = obs_proven.data else {
+        panic!("expected ExecutionSummary");
+    };
+    assert!(exec_proven.executed.is_some());
+    assert!(exec_proven.evidence.solve_started_proof);
+    assert!(exec_proven.evidence.attempt_bound_proof);
+    assert_eq!(
+        exec_proven.evidence.proof_source.as_deref(),
+        Some("accepted_terminal_state_provenance")
+    );
+}
+
+#[tokio::test]
+async fn preflight_limit_approval_projects_awaiting_limit_confirmation() {
+    use crate::resource_limit_approval::{
+        decide_limit_approval, find_active_preflight_limit_approval_at,
+        record_or_reuse_limit_approval, LimitApprovalBinding, LimitApprovalPhase,
+        LimitApprovalRequest, LimitApprovalStatus, LimitDecisionAction,
+    };
+    use crate::resource_limits::{LimitEnforcement, LimitId, LimitUnit, LimitWarning, LimitsPolicy};
+
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p06-r13"),
+    ));
+
+    let temp_dir = tempfile::tempdir().expect("tempdir for workspace limit db");
+    let db_path = temp_dir.path().join("workspace.db");
+    let policy = LimitsPolicy::load(&db_path).expect("load default limits policy");
+
+    let run_id = fullmag_application::RunId::parse("run-limit-gate").unwrap();
+    let task_id = fullmag_application::TaskId::parse("task-limit-gate").unwrap();
+    let attempt_id = fullmag_application::AttemptId::parse("att-limit-gate").unwrap();
+    let ownership_epoch = fullmag_application::OwnershipEpoch::new(3).unwrap();
+    let claim_id = fullmag_application::ClaimIdentity {
+        run_id: run_id.clone(),
+        task_id: task_id.clone(),
+        attempt_id: attempt_id.clone(),
+        ownership_epoch,
+        lease_token: fullmag_application::LeaseToken::parse("lease-limit-gate-token").unwrap(),
+    };
+
+    // 1. Real worker preflight producer writes AwaitingLimitConfirmation to workspace SQLite.
+    let recorded = record_or_reuse_limit_approval(
+        &db_path,
+        LimitApprovalRequest {
+            session_id: "sess-r13-limit".to_string(),
+            claim: claim_id.clone(),
+            phase: LimitApprovalPhase::Preflight,
+            generation_id: None,
+            policy_revision: policy.revision,
+            warnings: vec![LimitWarning {
+                limit_id: LimitId::SourceCaptureBytes,
+                label: "Source capture bytes".to_string(),
+                unit: LimitUnit::Bytes,
+                enforcement_mode: LimitEnforcement::WarnAndAsk,
+                required_value: 200_000_000,
+                threshold_value: 100_000_000,
+                available_value: None,
+                setting_value: Some(250_000_000),
+            }],
+            result_preserved: None,
+        },
+    )
+    .expect("record real preflight limit approval");
+    assert_eq!(recorded.status, LimitApprovalStatus::AwaitingLimitConfirmation);
+
+    // 2. Real background-projector helper reads workspace SQLite into process-local memory.
+    let projected = find_active_preflight_limit_approval_at(
+        &db_path,
+        "sess-r13-limit",
+        &run_id,
+        task_id.as_str(),
+        attempt_id.as_str(),
+        ownership_epoch.value(),
+    )
+    .expect("project active preflight approval")
+    .expect("active preflight approval must be found");
+    assert_eq!(projected.approval_id, recorded.id);
+    assert_eq!(projected.status, LimitApprovalStatus::AwaitingLimitConfirmation);
+
+    let mut snap = make_snapshot("sess-r13-limit").await;
+    snap.run = Some(make_run("sess-r13-limit", "run-limit-gate", "running"));
+    snap.session.resolved_backend = Some("fem".to_string());
+    snap.session.resolved_device = Some("gpu".to_string());
+    snap.session.resolved_precision = Some("double".to_string());
+    snap.session.resolved_mode = Some("strict".to_string());
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 1,
+        completed_stage_indexes: vec![],
+        stages: vec![serde_json::from_value(json!({
+            "stage_id": "relax-1",
+            "kind": "relax",
+            "status": "running"
+        }))
+        .unwrap()],
+        stage_statuses: vec![StageLifecycleState::Running],
+        active_stage_index: Some(0),
+        active_stage_kind: Some("relax".to_string()),
+        runtime_state: RuntimeLifecycleState::Running,
+    });
+    snap.accepted_projection_evidence.active_limit_approval = Some(projected);
+
+    let (ctx, read_ctx, live_ref) = register_and_issue(&state, &grants, "sess-r13-limit", snap).await;
+
+    // 3. fm_get_execution reads ONLY in-memory projected state -> reports
+    // "awaiting_limit_confirmation" with solve_started_proof=false, distinct from waiting_for_compute!
+    let obs = get_execution(&state, &grants, &read_ctx, &live_ref)
+        .await
+        .expect("get_execution while awaiting limit confirmation");
+    let Some(ObservationData::Execution(exec)) = obs.data else {
+        panic!("expected ExecutionSummary");
+    };
+    assert_eq!(
+        exec.evidence.worker_lifecycle_state,
+        "awaiting_limit_confirmation"
+    );
+    assert!(!exec.evidence.solve_started_proof);
+    assert!(exec.executed.is_none());
+    assert!(exec
+        .evidence
+        .missing_evidence
+        .contains(&WarningCode::WorkerStartedSolveUnconfirmed));
+
+    // 4. Real user approval (`decide_limit_approval` ContinueOnce) clears the projected gate.
+    let binding = LimitApprovalBinding {
+        session_id: "sess-r13-limit".to_string(),
+        claim: claim_id,
+        phase: LimitApprovalPhase::Preflight,
+        generation_id: None,
+    };
+    let decided = decide_limit_approval(
+        &db_path,
+        &binding,
+        &recorded.id,
+        recorded.revision,
+        LimitDecisionAction::ContinueOnce,
+    )
+    .expect("approve limit gate");
+    assert_eq!(decided.resource.status, LimitApprovalStatus::Approved);
+
+    let after_decision = find_active_preflight_limit_approval_at(
+        &db_path,
+        "sess-r13-limit",
+        &run_id,
+        task_id.as_str(),
+        attempt_id.as_str(),
+        ownership_epoch.value(),
+    )
+    .expect("re-project after approval");
+    assert!(after_decision.is_none());
+
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        guard
+            .as_mut()
+            .unwrap()
+            .accepted_projection_evidence
+            .active_limit_approval = after_decision;
+    }
+    let obs_after = get_execution(&state, &grants, &read_ctx, &live_ref)
+        .await
+        .expect("get_execution after approval");
+    let Some(ObservationData::Execution(exec_after)) = obs_after.data else {
+        panic!("expected ExecutionSummary");
+    };
+    assert_eq!(exec_after.evidence.worker_lifecycle_state, "running");
 }

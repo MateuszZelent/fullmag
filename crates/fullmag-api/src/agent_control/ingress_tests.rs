@@ -207,6 +207,7 @@ async fn make_rich_live_snapshot(session_id: &str) -> Box<SessionStateResponse> 
         max_torque_T: 6.0e-10,
         per_object_scalars: HashMap::new(),
         table_expressions: Vec::new(),
+        unmeasured_scalars: Default::default(),
     };
     snap.upsert_scalar_row_with_cache(row);
 
@@ -1918,4 +1919,136 @@ async fn wire_profile_opt_in_enforces_explicit_legacy_handshake() {
         Some("no-store")
     );
     assert!(!String::from_utf8_lossy(&rev_bytes).contains("sess-wire-dual"));
+}
+
+#[tokio::test]
+async fn single_request_id_correlation_and_honest_audit_error_outcomes() {
+    let rig = setup_rig_with_permissions("sess-r19-audit", all_observer_permissions(), false).await;
+    let router = build_full_api_router_with_mcp(
+        rig.state.clone(),
+        Some(Arc::<str>::from(TEST_REST_TOKEN)),
+        None,
+        false,
+        McpIngress::ObserverV1(rig.runtime.clone()),
+    );
+
+    // 1. Successful tool call without x-request-id -> HTTP header == AuditRing request_id, outcome == "ok".
+    let ok_req = mcp_post_request(
+        "/v2/mcp",
+        Some(&rig.bearer_token),
+        "tools/call",
+        Some("fm_get_session"),
+        &call_tool_body("r19-1", "fm_get_session", json!({})),
+    );
+    assert!(ok_req.headers().get("x-request-id").is_none());
+    let (status, headers, bytes) = collect_response(
+        router
+            .clone()
+            .oneshot(ok_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ok_http_rid = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id response header")
+        .to_string();
+    assert!(ok_http_rid.starts_with("fm-"));
+    let audit_snapshot = rig.runtime.audit.snapshot();
+    let ok_entry = audit_snapshot.last().expect("audit entry for ok call");
+    assert_eq!(
+        ok_entry.request_id, ok_http_rid,
+        "HTTP x-request-id header and AuditRing request_id MUST be identical"
+    );
+    assert_eq!(ok_entry.outcome, "ok");
+    assert!(ok_entry.response_bytes > 0);
+    let ok_rpc = parse_streamable_json_body(&headers, &bytes);
+    let live_ref = ok_rpc["result"]["structuredContent"]["ref"].clone();
+
+    // 2. HTTP 200 tool error (isError=true via revision_conflict) without x-request-id:
+    //    - HTTP x-request-id == AuditRing request_id (single UUID)
+    //    - AuditRing MUST NOT log "ok"!
+    let mut bad_ref = live_ref.clone();
+    bad_ref["scene_revision"] = json!("999999");
+    let err_req = mcp_post_request(
+        "/v2/mcp",
+        Some(&rig.bearer_token),
+        "tools/call",
+        Some("fm_get_results"),
+        &call_tool_body("r19-2", "fm_get_results", json!({ "expected": bad_ref })),
+    );
+    assert!(err_req.headers().get("x-request-id").is_none());
+    let (err_status, err_headers, err_bytes) = collect_response(
+        router
+            .clone()
+            .oneshot(err_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(err_status, StatusCode::OK);
+    let err_http_rid = err_headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id on tool error")
+        .to_string();
+    let err_rpc = parse_streamable_json_body(&err_headers, &err_bytes);
+    assert_eq!(err_rpc["result"]["isError"], json!(true));
+    let audit_after_tool_err = rig.runtime.audit.snapshot();
+    let tool_err_entry = audit_after_tool_err
+        .last()
+        .expect("audit entry for tool error");
+    assert_eq!(
+        tool_err_entry.request_id, err_http_rid,
+        "tool-error HTTP x-request-id and AuditRing request_id MUST be identical"
+    );
+    assert_ne!(
+        tool_err_entry.outcome, "ok",
+        "HTTP 200 tool error (isError=true) MUST NOT be logged as ok"
+    );
+    assert!(
+        tool_err_entry.outcome.starts_with("http_200_tool_error"),
+        "expected http_200_tool_error*, got {}",
+        tool_err_entry.outcome
+    );
+
+    // 3. JSON-RPC method error without x-request-id -> single request_id + NOT "ok"!
+    let rpc_err_req = mcp_post_request(
+        "/v2/mcp",
+        Some(&rig.bearer_token),
+        "nonexistent/method",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "r19-3",
+            "method": "nonexistent/method",
+            "params": {
+                "_meta": modern_meta()
+            }
+        }),
+    );
+    assert!(rpc_err_req.headers().get("x-request-id").is_none());
+    let (rpc_status, rpc_headers, _rpc_bytes) = collect_response(
+        router
+            .oneshot(rpc_err_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    let rpc_http_rid = rpc_headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id on rpc error")
+        .to_string();
+    let audit_after_rpc_err = rig.runtime.audit.snapshot();
+    let rpc_err_entry = audit_after_rpc_err
+        .last()
+        .expect("audit entry for rpc error");
+    assert_eq!(rpc_err_entry.request_id, rpc_http_rid);
+    assert_ne!(
+        rpc_err_entry.outcome, "ok",
+        "JSON-RPC error (status={rpc_status}) MUST NOT be logged as ok"
+    );
 }

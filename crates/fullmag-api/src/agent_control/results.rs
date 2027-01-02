@@ -274,6 +274,21 @@ fn quantity_is_explicitly_unavailable(
     })
 }
 
+fn row_quantity_is_unmeasured(row: &ScalarRow, req: &ResolvedQuantityRequest) -> bool {
+    if row.unmeasured_scalars.is_empty() {
+        return false;
+    }
+    if row.unmeasured_scalars.contains(&req.quantity_id) {
+        return true;
+    }
+    req.row_entry.is_some_and(|entry| {
+        row.unmeasured_scalars.contains(entry.metric_key)
+            || entry
+                .canonical_catalog_id
+                .is_some_and(|cid| row.unmeasured_scalars.contains(cid))
+    })
+}
+
 fn is_confirmed_terminal_run(snapshot: &SessionStateResponse) -> bool {
     let run_terminal = snapshot.run.as_ref().is_some_and(|run| {
         matches!(
@@ -318,6 +333,7 @@ enum ScalarLineageState<'a> {
         row: &'a ScalarRow,
         attempt_id: Option<String>,
         ownership_epoch: Option<DecimalU64>,
+        stage_id: Option<String>,
     },
     Unverified {
         row: &'a ScalarRow,
@@ -435,10 +451,16 @@ fn evaluate_scalar_lineage<'a>(
                     return ScalarLineageState::OtherStage;
                 }
             }
+            let verified_stage_id = {
+                let trimmed = step_id.trim();
+                (!trimmed.is_empty() && validate_domain_id(trimmed, "stage_id").is_ok())
+                    .then(|| trimmed.to_owned())
+            };
             return ScalarLineageState::Verified {
                 row,
                 attempt_id: bound.live_ref.attempt_id.clone(),
                 ownership_epoch: bound.live_ref.ownership_epoch,
+                stage_id: verified_stage_id,
             };
         }
         return if source.series.is_some() {
@@ -464,6 +486,7 @@ fn evaluate_scalar_lineage<'a>(
             row,
             attempt_id: None,
             ownership_epoch: None,
+            stage_id: bound.active_stage_id.clone(),
         }
     } else {
         ScalarLineageState::Mismatched
@@ -622,6 +645,7 @@ pub(crate) fn summarize_results(
 
     let mut warnings = Vec::new();
     let mut has_missing_quantity = false;
+    let mut verified_stage_id: Option<String> = None;
 
     let latest_scalar = match evaluate_scalar_lineage(bound, snapshot, current_run_id, stage_id) {
         ScalarLineageState::NoPhysicalRow | ScalarLineageState::OtherStage => {
@@ -658,10 +682,14 @@ pub(crate) fn summarize_results(
             row,
             attempt_id,
             ownership_epoch,
+            stage_id: proven_stage_id,
         } => {
+            verified_stage_id = proven_stage_id;
             let mut quantities = Vec::with_capacity(requested_quantities.len());
             for req in &requested_quantities {
-                if quantity_is_explicitly_unavailable(snapshot, req) {
+                if quantity_is_explicitly_unavailable(snapshot, req)
+                    || row_quantity_is_unmeasured(row, req)
+                {
                     has_missing_quantity = true;
                     quantities.push(ScalarQuantityEntry {
                         quantity_id: req.quantity_id.clone(),
@@ -742,6 +770,7 @@ pub(crate) fn summarize_results(
 
     let summary_stage_id = stage_id
         .map(str::to_owned)
+        .or(verified_stage_id)
         .or_else(|| bound.active_stage_id.clone());
 
     Ok(Observation {

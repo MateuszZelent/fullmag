@@ -1232,3 +1232,170 @@ async fn telemetry_tick_does_not_invalidate_scene() {
     assert_eq!(ref_after, session_obs.ref_pin);
     assert!(ver_after > session_obs.revision.value());
 }
+
+#[tokio::test]
+async fn stage_transition_stale_series_reports_scalars_absent_matching_results() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p04-r18"),
+    ));
+
+    let mut snap = make_snapshot("sess-r18-trans", "R18_STAGE_TRANSITION", 1_700_000_099_000).await;
+    snap.run = Some(RunManifest {
+        run_id: "run-r18".to_string(),
+        session_id: "sess-r18-trans".to_string(),
+        status: "running".to_string(),
+        total_steps: 10,
+        final_time: None,
+        final_e_ex: None,
+        final_e_demag: None,
+        final_e_ext: None,
+        final_e_ani: None,
+        final_e_dmi: None,
+        final_e_rotated_dmi: None,
+        final_e_total: None,
+        artifact_dir: "/secret/r18".to_string(),
+    });
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 2,
+        completed_stage_indexes: vec![0],
+        stages: vec![
+            make_stage_record(Some("stage-a"), StageLifecycleState::Completed),
+            make_stage_record(Some("stage-b"), StageLifecycleState::Running),
+        ],
+        stage_statuses: vec![StageLifecycleState::Completed, StageLifecycleState::Running],
+        active_stage_index: Some(1),
+        active_stage_kind: Some("dynamic".to_string()),
+        runtime_state: RuntimeLifecycleState::Running,
+    });
+    let row_a: ScalarRow = serde_json::from_value(serde_json::json!({
+        "kind": "physical_observation",
+        "step": 10,
+        "time": 1.0e-11,
+        "solver_dt": 1.0e-12,
+        "mx": 1.0, "my": 0.0, "mz": 0.0,
+        "e_ex": 0.0, "e_demag": 0.0, "e_ext": 0.0, "e_total": 0.0,
+        "max_dm_dt": 1e3, "max_h_eff": 1e4, "max_h_demag": 1e3
+    }))
+    .unwrap();
+    snap.upsert_scalar_row_with_cache(row_a);
+    snap.scalar_revision = 1;
+
+    let (ctx, pin) = register_live_session(&state, "sess-r18-trans", snap, true).await;
+    let stage_a_id = AcceptedLiveScalarIdentity {
+        run_id: "run-r18".to_string(),
+        task_id: "task-a".to_string(),
+        step_id: "stage-a".to_string(),
+        case_id: "default".to_string(),
+        attempt_id: "att-a".to_string(),
+        ownership_epoch: 1,
+    };
+    let stage_b_id = AcceptedLiveScalarIdentity {
+        run_id: "run-r18".to_string(),
+        task_id: "task-b".to_string(),
+        step_id: "stage-b".to_string(),
+        case_id: "default".to_string(),
+        attempt_id: "att-b".to_string(),
+        ownership_epoch: 2,
+    };
+
+    // Case 1: Stage B is active (`active_live_identity = stage-b`), `series` still retains Stage A.
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(crate::schemas::scalars::ScalarObservationSource {
+                session_id: "sess-r18-trans".to_string(),
+                run_id: "run-r18".to_string(),
+                request_scope_epoch: pin.request_scope_epoch.clone(),
+                source_step: 10,
+                scalar_revision: 1,
+            }),
+            accepted_live_identity: None,
+            active_live_identity: Some(stage_b_id.clone()),
+            series: Some(CurrentScalarSeries {
+                identity: stage_a_id.clone(),
+                row_revisions: vec![1],
+            }),
+        });
+    }
+    let read_ctx = issue_context(&grants, pin.clone());
+    let sess_obs = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("get_session during A->B transition");
+    let Some(ObservationData::Session(summary)) = sess_obs.data else {
+        panic!("expected SessionSummary");
+    };
+    assert!(
+        !summary.sources.scalars_present,
+        "scalars_present MUST be false during A->B transition when series retains stale stage-a"
+    );
+    let results_obs = crate::agent_control::results::get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &fullmag_application::agent_control::ResultsQuery {
+            expected: sess_obs.ref_pin.clone(),
+            stage_id: None,
+            quantity_ids: Some(vec!["mx_mean".to_string()]),
+        },
+    )
+    .await
+    .expect("get_results during A->B transition");
+    assert!(results_obs.data.is_none());
+
+    // Case 2: Stage B publishes its first accepted scalar row -> scalars_present becomes true AND results match!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        s.clear_scalar_rows_with_cache();
+        let row_b: ScalarRow = serde_json::from_value(serde_json::json!({
+            "kind": "physical_observation",
+            "step": 1,
+            "time": 1.0e-12,
+            "solver_dt": 1.0e-12,
+            "mx": 0.5, "my": 0.5, "mz": 0.7,
+            "e_ex": 0.0, "e_demag": 0.0, "e_ext": 0.0, "e_total": 0.0,
+            "max_dm_dt": 1e3, "max_h_eff": 1e4, "max_h_demag": 1e3
+        }))
+        .unwrap();
+        s.upsert_scalar_row_with_cache(row_b);
+        s.scalar_revision = 2;
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(crate::schemas::scalars::ScalarObservationSource {
+                session_id: "sess-r18-trans".to_string(),
+                run_id: "run-r18".to_string(),
+                request_scope_epoch: pin.request_scope_epoch.clone(),
+                source_step: 1,
+                scalar_revision: 2,
+            }),
+            accepted_live_identity: Some(stage_b_id.clone()),
+            active_live_identity: Some(stage_b_id.clone()),
+            series: Some(CurrentScalarSeries {
+                identity: stage_b_id,
+                row_revisions: vec![2],
+            }),
+        });
+    }
+    let sess_obs_b = get_session(&state, &grants, &read_ctx)
+        .await
+        .expect("get_session after stage-b publishes");
+    let Some(ObservationData::Session(summary_b)) = sess_obs_b.data else {
+        panic!("expected SessionSummary");
+    };
+    assert!(summary_b.sources.scalars_present);
+    let results_obs_b = crate::agent_control::results::get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &fullmag_application::agent_control::ResultsQuery {
+            expected: sess_obs_b.ref_pin,
+            stage_id: None,
+            quantity_ids: Some(vec!["mx_mean".to_string()]),
+        },
+    )
+    .await
+    .expect("get_results after stage-b publishes");
+    assert_eq!(results_obs_b.availability, Availability::Available);
+}

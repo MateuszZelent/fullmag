@@ -1328,6 +1328,10 @@ pub(crate) struct ScalarRow {
     pub per_object_scalars: HashMap<String, HashMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_expressions: Vec<String>,
+    /// Explicit scalar metric keys left at `0.0` because the producing solver
+    /// did not measure them (propagated from `StepStats::unmeasured_scalars`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unmeasured_scalars: std::collections::BTreeSet<String>,
 }
 
 impl ScalarRow {
@@ -1353,7 +1357,11 @@ impl ScalarRow {
             e_ext: stats.e_ext,
             e_ani: stats.e_ani,
             e_dmi: stats.e_dmi,
-            e_rotated_dmi: Some(stats.e_rotated_dmi),
+            e_rotated_dmi: if stats.unmeasured_scalars.contains("e_rotated_dmi") {
+                None
+            } else {
+                Some(stats.e_rotated_dmi)
+            },
             e_total: stats.e_total,
             direct_spin_torque: stats.direct_spin_torque,
             max_dm_dt: stats.max_dm_dt,
@@ -1363,6 +1371,7 @@ impl ScalarRow {
             max_torque_T: stats.max_torque_T,
             per_object_scalars: stats.per_object_scalars.clone(),
             table_expressions: Vec::new(),
+            unmeasured_scalars: stats.unmeasured_scalars.clone(),
         }
     }
 
@@ -1655,6 +1664,11 @@ pub(crate) struct SessionStateResponse {
     /// deserialized from imported snapshots.
     #[serde(skip)]
     pub latest_scalar_source: Option<CurrentScalarSourceState>,
+    /// Process-local accepted-projection evidence (verified FEM solver profile
+    /// provenance, attempt execution proof, canonical launcher override, and
+    /// active preflight limit approval). Never serialized or accepted from JSON.
+    #[serde(skip, default)]
+    pub accepted_projection_evidence: AcceptedProjectionEvidence,
     pub engine_log: Vec<EngineLogEntry>,
     pub solver_profile: SolverProfileResource,
     pub quantities: Vec<QuantityDescriptor>,
@@ -1753,6 +1767,75 @@ pub(crate) struct SessionStateResponse {
 /// Maximum number of recent `SceneDocument` / paired script snapshots kept in
 /// memory for surgical `SCENE_AHEAD` diffing and atomic paired undo/redo.
 pub(crate) const SCENE_HISTORY_CAPACITY: usize = 32;
+
+/// Process-local provenance for an accepted `SolverProfileResource` loaded by
+/// `accepted_solver_profile::load_verified_projection` (which enforces
+/// `sample.trace.is_none()` on FEM step profiles while verifying exact
+/// `WorkerExecutionReceiptIdentity` against the durable catalog & journal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcceptedSolverProfileProvenance {
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub stage_sequence: u64,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub profile_content_sha256: String,
+}
+
+/// Concrete executed lane proven by validated worker runtime evidence
+/// (`validate_accepted_state_execution_provenance` on terminal
+/// `MagnetizationState` or validated `running_runtime_capabilities` on a
+/// physical live observation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcceptedExecutedLaneProof {
+    pub backend: String,
+    pub device: String,
+    pub precision: String,
+    pub mode: String,
+    pub engine_id: String,
+    pub device_identity: Option<String>,
+}
+
+/// Process-local attempt-bound execution proof published by
+/// `live_accepted_projection` (never deserialized from untrusted JSON or
+/// inferred from planner resolution alone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcceptedExecutionProof {
+    pub run_id: String,
+    pub task_id: String,
+    pub step_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub solve_started: bool,
+    pub executed_lane: Option<AcceptedExecutedLaneProof>,
+    pub proof_source: String,
+}
+
+/// Process-local provenance for canonical `runtime_device_override`
+/// (`source == "managed_launcher"`) on the accepted study catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LauncherDeviceOverrideProvenance {
+    pub overridden: bool,
+    pub device: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Process-local projection of an active preflight resource-limit confirmation
+/// gate pinned to one attempt (defined in `resource_limit_approval` so
+/// worker-only test roots stay decoupled from `crate::types`).
+pub(crate) use crate::resource_limit_approval::ActiveLimitApprovalState;
+
+/// Process-local evidence bundle maintained by `live_accepted_projection` and
+/// cleared/replaced on session transitions. Never serialized into public JSON
+/// or OpenAPI payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AcceptedProjectionEvidence {
+    pub solver_profile_provenance: Option<AcceptedSolverProfileProvenance>,
+    pub execution_proof: Option<AcceptedExecutionProof>,
+    pub launcher_device_override: Option<LauncherDeviceOverrideProvenance>,
+    pub active_limit_approval: Option<ActiveLimitApprovalState>,
+}
 
 /// Server-owned disk write policy governing `POST /v2/sessions/current/model/script/save`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -1893,34 +1976,133 @@ impl SessionStateResponse {
     /// Strictly O(1) check for current physical scalar availability under a
     /// brief snapshot read lock (never scans `scalar_rows`).
     ///
-    /// Accounts for stage transitions that retain prior-stage chart history
-    /// while clearing `public_source`, `accepted_live_identity`, and
-    /// `active_live_identity` (returns `false` until the new stage publishes).
+    /// Aligned with `agent_control::results::evaluate_scalar_lineage`: rejects
+    /// stale prior-stage series retained across stage A -> B transitions (even
+    /// while `active_live_identity` or `active_stage_index` already moved to
+    /// stage B) and rejects mismatched `public_source`/`accepted_live_identity`/
+    /// `series` lineage so `fm_get_session.sources.scalars_present` agrees with
+    /// `fm_get_results`.
     pub(crate) fn has_physical_scalar_observation_o1(&self) -> bool {
         if self.scalar_rows.is_empty() {
             return false;
         }
-        if let Some(source) = self.latest_scalar_source.as_ref() {
-            if source.series.is_some()
-                && source.public_source.is_none()
-                && source.accepted_live_identity.is_none()
-                && source.active_live_identity.is_none()
+        let has_physical = if let Some(cache) = self.physical_scalar_cache {
+            if cache.observed_len == self.scalar_rows.len()
+                && cache.observed_revision == self.scalar_revision
+            {
+                cache.physical_count > 0
+            } else {
+                self.scalar_rows
+                    .last()
+                    .is_some_and(|row| row.is_physical_observation())
+            }
+        } else {
+            self.scalar_rows
+                .last()
+                .is_some_and(|row| row.is_physical_observation())
+        };
+        if !has_physical {
+            return false;
+        }
+
+        let Some(source) = self.latest_scalar_source.as_ref() else {
+            return true;
+        };
+
+        let current_run_id = self
+            .run
+            .as_ref()
+            .map(|r| r.run_id.trim())
+            .filter(|id| !id.is_empty());
+
+        let active_non_terminal_stage = self.stage_execution.as_ref().and_then(|se| {
+            let idx = se.active_stage_index?;
+            let record = se.stages.get(idx)?;
+            if matches!(
+                record.status,
+                StageLifecycleState::Completed
+                    | StageLifecycleState::Cancelled
+                    | StageLifecycleState::Stopped
+                    | StageLifecycleState::Failed
+                    | StageLifecycleState::Skipped
+            ) {
+                return None;
+            }
+            Some(
+                record
+                    .stage_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("stage-{idx:03}")),
+            )
+        });
+
+        let is_confirmed_terminal = self.run.as_ref().is_some_and(|run| {
+            matches!(
+                run.status.as_str(),
+                "completed" | "failed" | "cancelled" | "stopped"
+            )
+        }) && self.stage_execution.as_ref().is_none_or(|se| {
+            matches!(
+                se.runtime_state,
+                RuntimeLifecycleState::Completed
+                    | RuntimeLifecycleState::Failed
+                    | RuntimeLifecycleState::Cancelled
+            )
+        });
+
+        if let Some(ps) = source.public_source.as_ref() {
+            if ps.session_id != self.session.session_id
+                || current_run_id.is_some_and(|run_id| ps.run_id != run_id)
+                || ps.scalar_revision != self.scalar_revision
             {
                 return false;
             }
         }
-        if let Some(cache) = self.physical_scalar_cache {
-            if cache.observed_len == self.scalar_rows.len()
-                && cache.observed_revision == self.scalar_revision
+
+        if let Some(acc) = source.accepted_live_identity.as_ref() {
+            if current_run_id.is_some_and(|run_id| acc.run_id != run_id)
+                || active_non_terminal_stage
+                    .as_deref()
+                    .is_some_and(|stage| acc.step_id != stage)
             {
-                return cache.physical_count > 0;
+                return false;
             }
         }
-        // Uncached direct-mutation fallback (e.g. unit test pushing directly
-        // to `scalar_rows`): check only the single tail entry in O(1).
-        self.scalar_rows
-            .last()
-            .is_some_and(|row| row.is_physical_observation())
+
+        if source.active_live_identity.is_some() && source.accepted_live_identity.is_none() {
+            return false;
+        }
+
+        if let Some(series) = source.series.as_ref() {
+            if series.row_revisions.len() != self.scalar_rows.len()
+                || current_run_id.is_some_and(|run_id| series.identity.run_id != run_id)
+                || active_non_terminal_stage
+                    .as_deref()
+                    .is_some_and(|stage| series.identity.step_id != stage)
+            {
+                return false;
+            }
+            if let Some(active) = source.active_live_identity.as_ref() {
+                if series.identity != *active {
+                    return false;
+                }
+            }
+            if let Some(acc) = source.accepted_live_identity.as_ref() {
+                if series.identity != *acc {
+                    return false;
+                }
+            }
+            if source.active_live_identity.is_none() && source.accepted_live_identity.is_none() {
+                if !(is_confirmed_terminal && source.public_source.is_some()) {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
     /// Push a committed `SceneDocument` into the bounded 32-revision ring buffer.
@@ -3568,6 +3750,7 @@ mod tests {
             scalar_rows: Vec::new(),
             physical_scalar_cache: None,
             latest_scalar_source: None,
+            accepted_projection_evidence: Default::default(),
             engine_log: Vec::new(),
             solver_profile: SolverProfileResource::default(),
             quantities: Vec::new(),

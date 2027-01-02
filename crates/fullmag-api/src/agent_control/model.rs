@@ -26,6 +26,7 @@ use fullmag_authoring::{
 };
 use fullmag_ir::{
     AbsorbingBoundaryIR, MagnetizationConstraintIR, SelectionDefinitionIR, SelectionExprIR,
+    SelectionLimits,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -343,46 +344,211 @@ fn coupling_endpoint_object(endpoint: &SceneCouplingEndpoint) -> &str {
     }
 }
 
-fn selector_explicitly_targets_object<'a>(
+/// Sound conservative tri-state abstraction of `SelectionExprIR` membership for
+/// a specific `target_object_id` without compiling meshes, geometry occupancy,
+/// or `domain.active_mask` (`crates/fullmag-plan/src/selection/certificate.rs:686-845`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TriStateMembership {
+    /// The selection expression provably evaluates to `true` on every DOF
+    /// belonging to `target_object_id`.
+    ConfirmedMember,
+    /// The selection expression provably evaluates to `false` on every DOF
+    /// belonging to `target_object_id`.
+    ConfirmedExcluded,
+    /// Membership depends on runtime geometry, subregions, scalar predicates,
+    /// shared-interface overlap with another object, `domain.active_mask`, or
+    /// an unresolved/cyclic/over-budget selection reference.
+    Unknown,
+}
+
+/// Evaluate `expr` for `target_object_id` using sound conservative tri-state
+/// semantics aligned with `crates/fullmag-plan/src/selection/certificate.rs`
+/// and FEM shared-interface object membership (`crates/fullmag-plan/src/selection/fem.rs`).
+pub(crate) fn evaluate_selector_membership(
+    expr: &SelectionExprIR,
+    definitions: &[SelectionDefinitionIR],
+    target_object_id: &str,
+) -> TriStateMembership {
+    let limits = SelectionLimits::default();
+    let mut visiting = BTreeSet::new();
+    let mut remaining_nodes = limits.max_nodes;
+    evaluate_selector_membership_inner(
+        expr,
+        definitions,
+        target_object_id,
+        &mut visiting,
+        0,
+        limits.max_depth,
+        &mut remaining_nodes,
+    )
+}
+
+fn evaluate_selector_membership_inner<'a>(
     expr: &'a SelectionExprIR,
     definitions: &'a [SelectionDefinitionIR],
     target_object_id: &str,
     visiting: &mut BTreeSet<&'a str>,
-) -> bool {
+    depth: usize,
+    max_depth: usize,
+    remaining_nodes: &mut usize,
+) -> TriStateMembership {
+    if depth > max_depth || *remaining_nodes == 0 {
+        return TriStateMembership::Unknown;
+    }
+    *remaining_nodes -= 1;
+
     match expr {
-        SelectionExprIR::InObject { object_id }
-        | SelectionExprIR::InRegion { object_id, .. } => object_id == target_object_id,
-        SelectionExprIR::And { expressions }
-        | SelectionExprIR::Or { expressions }
-        | SelectionExprIR::Xor { expressions } => expressions.iter().any(|child| {
-            selector_explicitly_targets_object(child, definitions, target_object_id, visiting)
-        }),
+        // In `certificate.rs:696-700`, `InObject { object_id }` checks
+        // `membership.object_ids.contains(object_id)`. On every DOF belonging
+        // to `target_object_id`, `object_id == target_object_id` is always true.
+        // Because FEM shared interface DOFs can belong to multiple objects
+        // (`fem.rs:99`), a different `object_id` cannot be assumed false on all
+        // DOFs of `target_object_id` without topology compilation.
+        SelectionExprIR::InObject { object_id } => {
+            if object_id == target_object_id {
+                TriStateMembership::ConfirmedMember
+            } else {
+                TriStateMembership::Unknown
+            }
+        }
+        SelectionExprIR::And { expressions } => {
+            if expressions.is_empty() {
+                return TriStateMembership::Unknown;
+            }
+            let mut all_confirmed = true;
+            for child in expressions {
+                match evaluate_selector_membership_inner(
+                    child,
+                    definitions,
+                    target_object_id,
+                    visiting,
+                    depth + 1,
+                    max_depth,
+                    remaining_nodes,
+                ) {
+                    TriStateMembership::ConfirmedExcluded => {
+                        return TriStateMembership::ConfirmedExcluded;
+                    }
+                    TriStateMembership::ConfirmedMember => {}
+                    TriStateMembership::Unknown => {
+                        all_confirmed = false;
+                    }
+                }
+            }
+            if all_confirmed {
+                TriStateMembership::ConfirmedMember
+            } else {
+                TriStateMembership::Unknown
+            }
+        }
+        SelectionExprIR::Or { expressions } => {
+            if expressions.is_empty() {
+                return TriStateMembership::ConfirmedExcluded;
+            }
+            let mut all_excluded = true;
+            for child in expressions {
+                match evaluate_selector_membership_inner(
+                    child,
+                    definitions,
+                    target_object_id,
+                    visiting,
+                    depth + 1,
+                    max_depth,
+                    remaining_nodes,
+                ) {
+                    TriStateMembership::ConfirmedMember => {
+                        return TriStateMembership::ConfirmedMember;
+                    }
+                    TriStateMembership::ConfirmedExcluded => {}
+                    TriStateMembership::Unknown => {
+                        all_excluded = false;
+                    }
+                }
+            }
+            if all_excluded {
+                TriStateMembership::ConfirmedExcluded
+            } else {
+                TriStateMembership::Unknown
+            }
+        }
+        SelectionExprIR::Xor { expressions } => {
+            if expressions.is_empty() {
+                return TriStateMembership::ConfirmedExcluded;
+            }
+            let mut odd_members = false;
+            for child in expressions {
+                match evaluate_selector_membership_inner(
+                    child,
+                    definitions,
+                    target_object_id,
+                    visiting,
+                    depth + 1,
+                    max_depth,
+                    remaining_nodes,
+                ) {
+                    TriStateMembership::ConfirmedMember => {
+                        odd_members = !odd_members;
+                    }
+                    TriStateMembership::ConfirmedExcluded => {}
+                    TriStateMembership::Unknown => {
+                        return TriStateMembership::Unknown;
+                    }
+                }
+            }
+            if odd_members {
+                TriStateMembership::ConfirmedMember
+            } else {
+                TriStateMembership::ConfirmedExcluded
+            }
+        }
+        // In `certificate.rs:791-801`, `Not { expression }` evaluates
+        // `domain.active_mask[index] && !eval(expression)`.
+        // When `expression` is provably true (`ConfirmedMember`), `Not` is
+        // provably false (`ConfirmedExcluded`). When `expression` is false or
+        // unknown, `Not` depends on `domain.active_mask` (`Unknown`), so
+        // inert summary reads never attach `frozen_spins` to unverified or
+        // non-magnetic objects.
+        SelectionExprIR::Not { expression } => match evaluate_selector_membership_inner(
+            expression,
+            definitions,
+            target_object_id,
+            visiting,
+            depth + 1,
+            max_depth,
+            remaining_nodes,
+        ) {
+            TriStateMembership::ConfirmedMember => TriStateMembership::ConfirmedExcluded,
+            TriStateMembership::ConfirmedExcluded | TriStateMembership::Unknown => {
+                TriStateMembership::Unknown
+            }
+        },
         SelectionExprIR::Ref { selection_id } => {
             if !visiting.insert(selection_id.as_str()) {
-                return false;
+                return TriStateMembership::Unknown;
             }
-            let matched = definitions
+            let resolved = definitions
                 .iter()
                 .find(|def| def.id == *selection_id)
-                .is_some_and(|def| {
-                    selector_explicitly_targets_object(
+                .map_or(TriStateMembership::Unknown, |def| {
+                    evaluate_selector_membership_inner(
                         &def.expression,
                         definitions,
                         target_object_id,
                         visiting,
+                        depth + 1,
+                        max_depth,
+                        remaining_nodes,
                     )
                 });
             visiting.remove(selection_id.as_str());
-            matched
+            resolved
         }
-        // Negated (`Not`) and geometric/predicate/global selectors never prove
-        // explicit attachment to an excluded or unreferenced object_id.
-        SelectionExprIR::Not { .. }
+        SelectionExprIR::InRegion { .. }
         | SelectionExprIR::AllMagnetic {}
         | SelectionExprIR::InsideGeometry { .. }
         | SelectionExprIR::Compare { .. }
         | SelectionExprIR::Approx { .. }
-        | SelectionExprIR::Between { .. } => false,
+        | SelectionExprIR::Between { .. } => TriStateMembership::Unknown,
     }
 }
 
@@ -482,12 +648,8 @@ fn explicit_physics_modules(scene: &SceneDocument, obj: &SceneObject) -> Vec<Str
     for constraint in &scene.magnetization_constraints {
         let MagnetizationConstraintIR::FrozenSpins(fs) = constraint;
         if fs.enabled
-            && selector_explicitly_targets_object(
-                &fs.selector,
-                &scene.selections,
-                &obj.id,
-                &mut BTreeSet::new(),
-            )
+            && evaluate_selector_membership(&fs.selector, &scene.selections, &obj.id)
+                == TriStateMembership::ConfirmedMember
         {
             modules.insert("frozen_spins");
         }

@@ -379,10 +379,11 @@ fn sample_observation_for_tool(tool_name: &str) -> Observation {
                 }),
                 stage_timings_ms: Some(StageTimingsMs {
                     total_step_ms: Some(FiniteF64::new(0.8).unwrap()),
+                    rhs_ms: Some(FiniteF64::new(0.65).unwrap()),
                     exchange_ms: Some(FiniteF64::new(0.1).unwrap()),
                     demag_ms: Some(FiniteF64::new(0.5).unwrap()),
                     local_fields_ms: Some(FiniteF64::new(0.05).unwrap()),
-                    integrator_ms: Some(FiniteF64::new(0.1).unwrap()),
+                    integrator_ms: None,
                     publish_ms: Some(FiniteF64::new(0.05).unwrap()),
                 }),
             })),
@@ -1445,16 +1446,29 @@ async fn semantic_observation_invariants_and_utf8_byte_bounds() {
         Err(WireError::InvalidObservationState(_))
     ));
 
-    // 4. R08: reason == MaxSteps cannot report converged == true.
-    let mut bad_max_steps = sample_observation_for_tool("fm_get_solver_status");
-    if let Some(ObservationData::SolverStatus(ref mut st)) = bad_max_steps.data {
-        st.reason = Some(StageStopReasonCode::MaxSteps);
-        st.converged = true;
+    // 4. R08 + R15: non-convergent stop reasons (limits, cancellation, error, gradient)
+    //    can NEVER report converged == true.
+    for reason in [
+        StageStopReasonCode::MaxSteps,
+        StageStopReasonCode::MaxPseudotime,
+        StageStopReasonCode::MaxPhysicalTime,
+        StageStopReasonCode::UserCancelled,
+        StageStopReasonCode::BackendError,
+        StageStopReasonCode::Gradient,
+    ] {
+        let mut bad_stop = sample_observation_for_tool("fm_get_solver_status");
+        if let Some(ObservationData::SolverStatus(ref mut st)) = bad_stop.data {
+            st.reason = Some(reason);
+            st.converged = true;
+        }
+        assert!(
+            matches!(
+                encode_result(RequestId::Number(7), "req-st1", bad_stop),
+                Err(WireError::InvalidObservationState(_))
+            ),
+            "stop reason {reason:?} must reject converged=true"
+        );
     }
-    assert!(matches!(
-        encode_result(RequestId::Number(7), "req-st1", bad_max_steps),
-        Err(WireError::InvalidObservationState(_))
-    ));
 
     // 5. R08: StageMetricName <-> SI unit mismatch rejected by BOTH encode_result AND schema.
     let mut bad_unit_obs = sample_observation_for_tool("fm_get_solver_status");
@@ -1487,6 +1501,67 @@ async fn semantic_observation_invariants_and_utf8_byte_bounds() {
         validate_against_schema(solver_schema, &bad_unit_json).is_err(),
         "solver_status outputSchema must reject max_torque_Apm with unit T"
     );
+
+    // 5b. R15: Verified FEM dimensionless stopping metrics and `partial` + `metric_unrepresented`
+    //     validate cleanly against `fm_get_solver_status` outputSchema (while wrong units fail).
+    for fem_metric in [
+        StageMetricName::RepresentabilityStationary,
+        StageMetricName::MaxResidualL2,
+        StageMetricName::ResidualRelativeL2,
+        StageMetricName::KspResidualNorm,
+    ] {
+        let mut fem_obs = sample_observation_for_tool("fm_get_solver_status");
+        if let Some(ObservationData::SolverStatus(ref mut st)) = fem_obs.data {
+            st.metric = Some(StageMetric::new(
+                fem_metric,
+                FiniteF64::new(1.5e-10).unwrap(),
+                Some(FiniteF64::new(1.0e-9).unwrap()),
+            ));
+        }
+        let wire = encode_result(RequestId::Number(90), "req-fem-metric", fem_obs)
+            .expect("FEM stopping metric encodes");
+        validate_against_schema(solver_schema, &wire.structured_content)
+            .expect("FEM stopping metric matches solver_status outputSchema");
+
+        let mut bad_fem = wire.structured_content;
+        bad_fem["data"]["metric"]["unit"] = json!("A/m");
+        assert!(
+            validate_against_schema(solver_schema, &bad_fem).is_err(),
+            "FEM dimensionless metric {fem_metric:?} must reject unit A/m"
+        );
+    }
+
+    let mut partial_metric_obs = sample_observation_for_tool("fm_get_solver_status");
+    partial_metric_obs.availability = Availability::Partial;
+    partial_metric_obs.warnings = vec![WarningCode::MetricUnrepresented];
+    if let Some(ObservationData::SolverStatus(ref mut st)) = partial_metric_obs.data {
+        st.metric = None;
+    }
+    let partial_wire = encode_result(RequestId::Number(91), "req-partial-metric", partial_metric_obs)
+        .expect("partial unrepresented metric encodes");
+    validate_against_schema(solver_schema, &partial_wire.structured_content)
+        .expect("partial + metric_unrepresented matches solver_status outputSchema");
+
+    // 5c. R16: `rhs_ms` validates cleanly alongside omitted `integrator_ms`.
+    let perf_schema = find_tool(&tools, "fm_get_performance")
+        .output_schema
+        .as_ref()
+        .unwrap();
+    let perf_wire = encode_result(
+        RequestId::Number(92),
+        "req-perf-rhs",
+        sample_observation_for_tool("fm_get_performance"),
+    )
+    .expect("performance with rhs_ms encodes");
+    assert_eq!(
+        perf_wire.structured_content["data"]["stage_timings_ms"]["rhs_ms"],
+        json!(0.65)
+    );
+    assert!(perf_wire.structured_content["data"]["stage_timings_ms"]
+        .get("integrator_ms")
+        .is_none());
+    validate_against_schema(perf_schema, &perf_wire.structured_content)
+        .expect("performance with rhs_ms matches outputSchema");
 
     // 6. R08: Wrong ObservationSource even on Unavailable is rejected by ObserverToolService.
     struct WrongSourceObserver;

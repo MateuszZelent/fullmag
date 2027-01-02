@@ -376,6 +376,7 @@ fn build_resident_step_stats(
         hot_loop_control_scalar_host_sync_count: scalar_host_syncs,
         ..StepStats::default()
     };
+    stats.mark_unmeasured_scalars(&["solver_dt", "max_dm_dt"]);
     if backend.has_elastodynamics() {
         backend.set_coupled_energy_stats(&mut stats)?;
     }

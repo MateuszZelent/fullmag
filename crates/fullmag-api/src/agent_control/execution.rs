@@ -18,10 +18,11 @@ use serde_json::Value;
 
 use crate::agent_control::auth::GrantStore;
 use crate::agent_control::context::{resolve_bound_and_project, BoundRead};
+use crate::resource_limit_approval::{LimitApprovalPhase, LimitApprovalStatus};
 use crate::router_v2::handlers::sessions::status::{
     active_lane_capability_snapshot, is_fem_snapshot,
 };
-use crate::types::{AppState, SessionStateResponse};
+use crate::types::{AppState, RuntimeLifecycleState, SessionStateResponse};
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -143,14 +144,24 @@ fn resolve_consistent_lane_tuple(snapshot: &SessionStateResponse) -> Option<Conc
     }
 }
 
-fn parse_json_u64(value: Option<&Value>) -> Option<u64> {
-    let v = value?;
-    if let Some(n) = v.as_u64() {
-        return Some(n);
+fn is_confirmed_terminal_run(snapshot: &SessionStateResponse) -> bool {
+    let run_terminal = snapshot.run.as_ref().is_some_and(|run| {
+        matches!(
+            run.status.as_str(),
+            "completed" | "failed" | "cancelled" | "stopped"
+        )
+    });
+    if !run_terminal {
+        return false;
     }
-    v.as_str()
-        .and_then(|s| DecimalU64::parse_canonical(s).ok())
-        .map(DecimalU64::value)
+    snapshot.stage_execution.as_ref().is_none_or(|se| {
+        matches!(
+            se.runtime_state,
+            RuntimeLifecycleState::Completed
+                | RuntimeLifecycleState::Failed
+                | RuntimeLifecycleState::Cancelled
+        )
+    })
 }
 
 fn verify_attempt_execution_proof(
@@ -160,33 +171,23 @@ fn verify_attempt_execution_proof(
     ownership_epoch: DecimalU64,
     resolved: &ResolvedExecutionTier,
     is_fem: bool,
-) -> Option<ExecutedExecutionTier> {
+) -> Option<(ExecutedExecutionTier, String)> {
     let proof = snapshot
-        .metadata
-        .as_deref()?
-        .get("execution_proof")?
-        .as_object()?;
-
-    if proof.get("solve_started").and_then(Value::as_bool) != Some(true) {
+        .accepted_projection_evidence
+        .execution_proof
+        .as_ref()?;
+    if !proof.solve_started
+        || proof.run_id != run_id
+        || proof.attempt_id != attempt_id
+        || proof.ownership_epoch != ownership_epoch.value()
+    {
         return None;
     }
-    if proof.get("run_id").and_then(Value::as_str) != Some(run_id) {
-        return None;
-    }
-    if proof.get("attempt_id").and_then(Value::as_str) != Some(attempt_id) {
-        return None;
-    }
-    if parse_json_u64(proof.get("ownership_epoch")) != Some(ownership_epoch.value()) {
-        return None;
-    }
-
-    let backend = concrete_resolved_value(proof.get("backend").and_then(Value::as_str))?;
-    let device = concrete_resolved_value(proof.get("device").and_then(Value::as_str))?;
-    let precision = concrete_resolved_value(proof.get("precision").and_then(Value::as_str))?;
-    let mode = proof
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(ExecutionModeCode::parse)?;
+    let lane = proof.executed_lane.as_ref()?;
+    let backend = concrete_resolved_value(Some(lane.backend.as_str()))?;
+    let device = concrete_resolved_value(Some(lane.device.as_str()))?;
+    let precision = concrete_resolved_value(Some(lane.precision.as_str()))?;
+    let mode = ExecutionModeCode::parse(&lane.mode)?;
 
     // Fail closed if the execution proof contradicts the resolved lane identity.
     if backend != resolved.backend
@@ -197,20 +198,22 @@ fn verify_attempt_execution_proof(
         return None;
     }
 
-    let device_identity = proof
-        .get("device_identity")
-        .and_then(Value::as_str)
-        .and_then(non_empty_trimmed);
+    let device_identity = lane.device_identity.as_deref().and_then(non_empty_trimmed);
+    let source = non_empty_trimmed(&proof.proof_source)
+        .unwrap_or_else(|| "accepted_execution_proof".to_string());
 
-    Some(ExecutedExecutionTier {
-        discretization: normalize_discretization(&backend, if is_fem { "fem" } else { "fdm" }),
-        backend,
-        device,
-        precision,
-        mode,
-        attempt_id: attempt_id.to_owned(),
-        device_identity,
-    })
+    Some((
+        ExecutedExecutionTier {
+            discretization: normalize_discretization(&backend, if is_fem { "fem" } else { "fdm" }),
+            backend,
+            device,
+            precision,
+            mode,
+            attempt_id: attempt_id.to_owned(),
+            device_identity,
+        },
+        source,
+    ))
 }
 
 fn is_pre_solve_lifecycle(state: &str) -> bool {
@@ -227,38 +230,134 @@ fn is_pre_solve_lifecycle(state: &str) -> bool {
     )
 }
 
-fn has_attempt_accepted_solve_step(
+fn has_active_preflight_limit_confirmation(
+    snapshot: &SessionStateResponse,
+    current_run_id: Option<&str>,
+    current_attempt: Option<(&str, DecimalU64)>,
+) -> bool {
+    if is_confirmed_terminal_run(snapshot) {
+        return false;
+    }
+    let Some(run_id) = current_run_id else {
+        return false;
+    };
+    let Some(approval) = snapshot
+        .accepted_projection_evidence
+        .active_limit_approval
+        .as_ref()
+    else {
+        return false;
+    };
+    if approval.run_id != run_id
+        || approval.phase != LimitApprovalPhase::Preflight
+        || approval.status != LimitApprovalStatus::AwaitingLimitConfirmation
+    {
+        return false;
+    }
+    if let Some((attempt_id, owner_epoch)) = current_attempt {
+        approval.attempt_id == attempt_id && approval.ownership_epoch == owner_epoch.value()
+    } else {
+        true
+    }
+}
+
+fn resolve_explicit_launcher_override(snapshot: &SessionStateResponse) -> Option<bool> {
+    if let Some(prov) = snapshot
+        .accepted_projection_evidence
+        .launcher_device_override
+        .as_ref()
+    {
+        return Some(prov.overridden);
+    }
+    // Canonical `runtime_device_override` object when present on snapshot metadata:
+    // ONLY `source == "managed_launcher"` asserts a managed launcher override.
+    let obj = snapshot
+        .metadata
+        .as_deref()
+        .and_then(|meta| meta.get("runtime_device_override"))
+        .and_then(Value::as_object)?;
+    let source = obj.get("source").and_then(Value::as_str)?.trim();
+    if source == "managed_launcher" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn attempt_solve_started_proof_source(
+    bound: &BoundRead,
     snapshot: &SessionStateResponse,
     run_id: &str,
     attempt_id: &str,
     ownership_epoch: DecimalU64,
     worker_lifecycle_state: &str,
-) -> bool {
+) -> Option<&'static str> {
     if is_pre_solve_lifecycle(worker_lifecycle_state) {
-        return false;
+        return None;
     }
-    let Some(accepted) = snapshot
-        .latest_scalar_source
-        .as_ref()
-        .and_then(|src| src.accepted_live_identity.as_ref())
-    else {
-        return false;
-    };
-    if accepted.run_id != run_id
-        || accepted.attempt_id != attempt_id
-        || accepted.ownership_epoch != ownership_epoch.value()
-    {
-        return false;
+    if let Some(proof) = snapshot.accepted_projection_evidence.execution_proof.as_ref() {
+        if proof.solve_started
+            && proof.run_id == run_id
+            && proof.attempt_id == attempt_id
+            && proof.ownership_epoch == ownership_epoch.value()
+        {
+            return Some("accepted_execution_proof");
+        }
     }
+    let source = snapshot.latest_scalar_source.as_ref()?;
     let stage_has_step = snapshot
         .stage_execution
         .as_ref()
-        .and_then(|se| se.active_stage_index.and_then(|idx| se.stages.get(idx)))
-        .is_some_and(|stage| {
-            stage.applied_step.is_some_and(|s| s > 0)
-                || stage.completed_step.is_some_and(|s| s > 0)
+        .is_some_and(|se| {
+            se.active_stage_index
+                .and_then(|idx| se.stages.get(idx))
+                .is_some_and(|stage| {
+                    stage.applied_step.is_some_and(|s| s > 0)
+                        || stage.completed_step.is_some_and(|s| s > 0)
+                })
+                || (is_confirmed_terminal_run(snapshot)
+                    && se.stages.iter().any(|stage| {
+                        stage.applied_step.is_some_and(|s| s > 0)
+                            || stage.completed_step.is_some_and(|s| s > 0)
+                    }))
         });
-    snapshot.has_physical_scalar_observation_o1() || stage_has_step
+
+    if let Some(accepted) = source.accepted_live_identity.as_ref() {
+        if accepted.run_id == run_id
+            && accepted.attempt_id == attempt_id
+            && accepted.ownership_epoch == ownership_epoch.value()
+            && (snapshot.has_physical_scalar_observation_o1() || stage_has_step)
+        {
+            return Some("accepted_live_scalar");
+        }
+    }
+
+    // Confirmed terminal runs clear `accepted_live_identity` on completion
+    // (`live_accepted_projection.rs:6367`) while keeping pinned terminal
+    // `public_source` + `series.identity` (R11). Preserve `solve_started_proof`.
+    if is_confirmed_terminal_run(snapshot)
+        && source.active_live_identity.is_none()
+        && source.accepted_live_identity.is_none()
+    {
+        let public_matches = source.public_source.as_ref().is_some_and(|ps| {
+            ps.session_id == bound.live_ref.session_id
+                && ps.run_id == run_id
+                && ps.request_scope_epoch == bound.live_ref.request_scope_epoch
+        });
+        let series_matches = source.series.as_ref().is_some_and(|series| {
+            series.identity.run_id == run_id
+                && series.identity.attempt_id == attempt_id
+                && series.identity.ownership_epoch == ownership_epoch.value()
+        });
+        if public_matches
+            && series_matches
+            && (snapshot.has_physical_scalar_observation_o1() || stage_has_step)
+        {
+            return Some("accepted_terminal_scalar");
+        }
+    }
+
+    None
 }
 
 fn map_qualification_status(raw: &str) -> QualificationStatus {
@@ -298,28 +397,15 @@ pub(crate) fn execution_summary(
         })
     })();
 
-    let explicit_override = snapshot
-        .metadata
-        .as_deref()
-        .and_then(|meta| {
-            meta.pointer("/execution/launcher_override")
-                .or_else(|| meta.pointer("/resolved_execution/launcher_override"))
-        })
-        .and_then(Value::as_bool);
+    // R12: Never guess `launcher_override` from `authored != requested`.
+    // Populate ONLY from explicit canonical `runtime_device_override` provenance.
+    let explicit_override = resolve_explicit_launcher_override(snapshot);
 
     let requested = (|| {
         let backend = non_empty_trimmed(&lane.requested.backend)?;
         let device = non_empty_trimmed(&lane.requested.device)?;
         let precision = non_empty_trimmed(&lane.requested.precision)?;
         let mode = ExecutionModeCode::parse(&lane.requested.mode)?;
-        let launcher_override = explicit_override.or_else(|| {
-            authored.as_ref().map(|a| {
-                a.backend != backend
-                    || a.device != device
-                    || a.precision != precision
-                    || a.mode != mode
-            })
-        });
         Some(RequestedExecutionTier {
             discretization: normalize_discretization(
                 &backend,
@@ -329,7 +415,7 @@ pub(crate) fn execution_summary(
             device,
             precision,
             mode,
-            launcher_override,
+            launcher_override: explicit_override,
         })
     })();
 
@@ -359,17 +445,6 @@ pub(crate) fn execution_summary(
             .and_then(non_empty_trimmed),
     });
 
-    let worker_lifecycle_state = snapshot
-        .stage_execution
-        .as_ref()
-        .map(|se| se.runtime_state.as_str().to_string())
-        .unwrap_or_else(|| {
-            non_empty_code(
-                &crate::session::effective_runtime_status_code(snapshot),
-                "unknown",
-            )
-        });
-
     let current_run_id = bound.live_ref.run_id.as_deref();
     let current_attempt = bound
         .live_ref
@@ -377,26 +452,61 @@ pub(crate) fn execution_summary(
         .as_deref()
         .zip(bound.live_ref.ownership_epoch);
 
-    let executed = match (current_run_id, current_attempt, resolved.as_ref()) {
-        (Some(run_id), Some((attempt_id, owner_epoch)), Some(res)) => {
-            verify_attempt_execution_proof(snapshot, run_id, attempt_id, owner_epoch, res, is_fem)
+    let worker_lifecycle_state = if has_active_preflight_limit_confirmation(
+        snapshot,
+        current_run_id,
+        current_attempt,
+    ) {
+        "awaiting_limit_confirmation".to_string()
+    } else {
+        snapshot
+            .stage_execution
+            .as_ref()
+            .map(|se| se.runtime_state.as_str().to_string())
+            .unwrap_or_else(|| {
+                non_empty_code(
+                    &crate::session::effective_runtime_status_code(snapshot),
+                    "unknown",
+                )
+            })
+    };
+
+    let executed_with_source = if is_pre_solve_lifecycle(&worker_lifecycle_state) {
+        None
+    } else {
+        match (current_run_id, current_attempt, resolved.as_ref()) {
+            (Some(run_id), Some((attempt_id, owner_epoch)), Some(res)) => {
+                verify_attempt_execution_proof(
+                    snapshot,
+                    run_id,
+                    attempt_id,
+                    owner_epoch,
+                    res,
+                    is_fem,
+                )
+            }
+            _ => None,
         }
-        _ => None,
+    };
+    let (executed, executed_proof_source) = match executed_with_source {
+        Some((tier, source)) => (Some(tier), Some(source)),
+        None => (None, None),
     };
 
     let (solve_started_proof, attempt_bound_proof, proof_source) = if executed.is_some() {
-        (true, true, Some("attempt_execution_proof".to_string()))
+        (true, true, executed_proof_source)
     } else if let (Some(run_id), Some((attempt_id, owner_epoch))) =
         (current_run_id, current_attempt)
     {
-        if has_attempt_accepted_solve_step(
+        if let Some(src) = attempt_solve_started_proof_source(
+            bound,
             snapshot,
             run_id,
             attempt_id,
             owner_epoch,
             &worker_lifecycle_state,
         ) {
-            (true, false, Some("accepted_live_scalar".to_string()))
+            (true, false, Some(src.to_string()))
         } else {
             (false, false, None)
         }

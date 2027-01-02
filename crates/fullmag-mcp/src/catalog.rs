@@ -342,7 +342,8 @@ fn common_defs() -> Map<String, Value> {
                 "scalar_lineage_mismatch",
                 "quantity_unavailable",
                 "script_scene_drift_unknown",
-                "object_not_found"
+                "object_not_found",
+                "metric_unrepresented"
             ]
         }),
     );
@@ -1032,7 +1033,17 @@ fn solver_status_output_schema() -> Map<String, Value> {
                         stage_metric_branch(json!({ "const": "total_energy_plateau_range_J" }), "J"),
                         stage_metric_branch(json!({ "const": "relaxation_time_s" }), "s"),
                         stage_metric_branch(
-                            json!({ "type": "string", "enum": ["steps", "numerical_stagnation"] }),
+                            json!({
+                                "type": "string",
+                                "enum": [
+                                    "steps",
+                                    "numerical_stagnation",
+                                    "representability_stationary",
+                                    "max_residual_l2",
+                                    "residual_relative_l2",
+                                    "ksp_residual_norm"
+                                ]
+                            }),
                             "1"
                         )
                     ]
@@ -1124,6 +1135,7 @@ fn performance_output_schema() -> Map<String, Value> {
                     "additionalProperties": false,
                     "properties": {
                         "total_step_ms": { "type": "number" },
+                        "rhs_ms": { "type": "number" },
                         "exchange_ms": { "type": "number" },
                         "demag_ms": { "type": "number" },
                         "local_fields_ms": { "type": "number" },

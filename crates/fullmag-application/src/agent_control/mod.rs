@@ -140,6 +140,10 @@ mod tests {
         assert_eq!(StageMetricName::RelaxationTimeS.unit(), "s");
         assert_eq!(StageMetricName::Steps.unit(), "1");
         assert_eq!(StageMetricName::NumericalStagnation.unit(), "1");
+        assert_eq!(StageMetricName::RepresentabilityStationary.unit(), "1");
+        assert_eq!(StageMetricName::MaxResidualL2.unit(), "1");
+        assert_eq!(StageMetricName::ResidualRelativeL2.unit(), "1");
+        assert_eq!(StageMetricName::KspResidualNorm.unit(), "1");
 
         let mismatched = StageMetric {
             name: StageMetricName::MaxTorqueApm,
@@ -148,6 +152,30 @@ mod tests {
             threshold: None,
         };
         assert!(mismatched.validate().is_err());
+
+        let fem_mismatched = StageMetric {
+            name: StageMetricName::MaxResidualL2,
+            value: FiniteF64::new(1e-10).unwrap(),
+            unit: "A/m".into(),
+            threshold: None,
+        };
+        assert!(fem_mismatched.validate().is_err());
+
+        // StageTimingsMs keeps `rhs_ms` distinct from `integrator_ms` (R16).
+        let timings = StageTimingsMs {
+            total_step_ms: Some(FiniteF64::new(4.0).unwrap()),
+            rhs_ms: Some(FiniteF64::new(3.2).unwrap()),
+            exchange_ms: Some(FiniteF64::new(0.8).unwrap()),
+            demag_ms: Some(FiniteF64::new(2.0).unwrap()),
+            local_fields_ms: Some(FiniteF64::new(0.4).unwrap()),
+            integrator_ms: None,
+            publish_ms: None,
+        };
+        let encoded = serde_json::to_value(&timings).expect("serialize StageTimingsMs");
+        assert_eq!(encoded["rhs_ms"], serde_json::json!(3.2));
+        assert!(encoded.get("integrator_ms").is_none());
+        let decoded: StageTimingsMs = serde_json::from_value(encoded).expect("roundtrip");
+        assert_eq!(decoded, timings);
     }
 
     #[test]

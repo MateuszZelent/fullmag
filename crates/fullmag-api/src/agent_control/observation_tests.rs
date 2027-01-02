@@ -221,6 +221,7 @@ fn make_physical_scalar_row(step: u64, time: f64, mx: f64) -> ScalarRow {
         max_torque_T: 1.5e-10,
         per_object_scalars: HashMap::new(),
         table_expressions: Vec::new(),
+        unmeasured_scalars: Default::default(),
     }
 }
 
@@ -1673,7 +1674,9 @@ async fn unrelated_windows_are_not_compared() {
     assert_eq!(timings.exchange_ms.map(|v| v.value()), Some(0.1));
     assert_eq!(timings.demag_ms.map(|v| v.value()), Some(0.5));
     assert_eq!(timings.local_fields_ms.map(|v| v.value()), Some(0.05));
-    assert_eq!(timings.integrator_ms.map(|v| v.value()), Some(0.1));
+    // R16: `"rhs_total"` (`stats.rhs_wall_time_ns`) maps strictly to `rhs_ms`, NEVER `integrator_ms`!
+    assert_eq!(timings.rhs_ms.map(|v| v.value()), Some(0.1));
+    assert_eq!(timings.integrator_ms, None);
     assert_eq!(timings.publish_ms.map(|v| v.value()), Some(0.05));
 
     // Case 5 (Direct-runner single-attempt live session parity — P07 Required #2):
@@ -1832,4 +1835,481 @@ async fn unrelated_windows_are_not_compared() {
     );
     assert!(perf_direct.publish_rate.is_none());
     assert!(perf_direct.stage_timings_ms.is_some());
+}
+
+#[tokio::test]
+async fn tangent_newton_unmeasured_defaults_are_missing_not_verified_zero() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p07-b07"),
+    ));
+
+    // Real production Tangent Newton producer (`fullmag-runner::StepStats::tangent_newton`,
+    // called by `fem/relax/lagrange.rs`) with genuine measured zeros `mz = 0.0` and `e_ext = 0.0`
+    // alongside unmeasured default slots (`max_dm_dt`, `max_h_eff`, `max_h_demag`, `solver_dt`,
+    // `e_ani`, `e_dmi`, `e_rotated_dmi`).
+    let stats = fullmag_runner::StepStats::tangent_newton(
+        12,
+        0.0,
+        [0.8, 0.6, 0.0],
+        [-1.2e-18, 3.4e-18, 0.0],
+        2.5e-4,
+        900_000,
+    );
+    let row = ScalarRow::from_accepted_stats(&stats);
+
+    let mut snap = make_snapshot("sess-b07-newton", 1_700_000_600_000).await;
+    snap.run = Some(make_run_manifest("sess-b07-newton", "run-b07", "running"));
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 1,
+        completed_stage_indexes: vec![],
+        stages: vec![make_stage_record(
+            "relax-newton",
+            StageLifecycleState::Running,
+            vec![],
+            None,
+            None,
+        )],
+        stage_statuses: vec![StageLifecycleState::Running],
+        active_stage_index: Some(0),
+        active_stage_kind: Some("relax".to_string()),
+        runtime_state: RuntimeLifecycleState::Running,
+    });
+    snap.upsert_scalar_row_with_cache(row);
+    snap.scalar_revision = 1;
+
+    let (ctx, pin) = register_live_session(&state, "sess-b07-newton", snap, true).await;
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        let id = make_live_identity("run-b07", "relax-newton", "att-b07", 3);
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(ScalarObservationSource {
+                session_id: "sess-b07-newton".to_string(),
+                run_id: "run-b07".to_string(),
+                request_scope_epoch: pin.request_scope_epoch.clone(),
+                source_step: 12,
+                scalar_revision: 1,
+            }),
+            accepted_live_identity: Some(id.clone()),
+            active_live_identity: Some(id.clone()),
+            series: Some(CurrentScalarSeries {
+                identity: id,
+                row_revisions: vec![1],
+            }),
+        });
+    }
+
+    let read_ctx = issue_context(&grants, pin);
+    let expected = extract_live_ref(
+        &state,
+        &ctx,
+        ctx.current_live_state.read().await.as_ref().unwrap(),
+    );
+
+    let obs = get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &ResultsQuery {
+            expected: expected.clone(),
+            stage_id: None,
+            quantity_ids: Some(vec![
+                "mx_mean".to_string(),
+                "mz_mean".to_string(),
+                "e_ext".to_string(),
+                "max_torque_Apm".to_string(),
+                "max_dm_dt".to_string(),
+                "max_h_eff".to_string(),
+                "max_h_demag".to_string(),
+                "solver_dt".to_string(),
+            ]),
+        },
+    )
+    .await
+    .expect("Tangent Newton results must succeed cleanly");
+    assert_eq!(obs.availability, Availability::Partial);
+    assert!(obs.warnings.contains(&WarningCode::QuantityUnavailable));
+    let Some(ObservationData::Results(res)) = obs.data else {
+        panic!("expected ResultsSummary");
+    };
+    let latest = res.latest_scalar.expect("verified latest_scalar");
+    let by_id: HashMap<&str, _> = latest
+        .quantities
+        .iter()
+        .map(|q| (q.quantity_id.as_str(), q))
+        .collect();
+
+    // Measured quantities (including genuine 0.0!) remain Verified.
+    assert_eq!(by_id["mx_mean"].status, QuantityValueStatus::Verified);
+    assert_eq!(by_id["mx_mean"].value.map(|v| v.value()), Some(0.8));
+    assert_eq!(by_id["mz_mean"].status, QuantityValueStatus::Verified);
+    assert_eq!(by_id["mz_mean"].value.map(|v| v.value()), Some(0.0));
+    assert_eq!(by_id["e_ext"].status, QuantityValueStatus::Verified);
+    assert_eq!(by_id["e_ext"].value.map(|v| v.value()), Some(0.0));
+    assert_eq!(by_id["max_torque_Apm"].status, QuantityValueStatus::Verified);
+    assert_eq!(by_id["max_torque_Apm"].value.map(|v| v.value()), Some(2.5e-4));
+
+    // Unmeasured defaults MUST be Missing (value: None), NEVER Verified(0.0)!
+    for unmeasured in ["max_dm_dt", "max_h_eff", "max_h_demag", "solver_dt"] {
+        assert_eq!(
+            by_id[unmeasured].status,
+            QuantityValueStatus::Missing,
+            "{unmeasured} must be Missing"
+        );
+        assert!(
+            by_id[unmeasured].value.is_none(),
+            "{unmeasured} value must be None"
+        );
+    }
+
+    // Also verify unmeasured energy slots (`e_ani`, `e_dmi`, `e_rotated_dmi`) are Missing.
+    let obs_e = get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &ResultsQuery {
+            expected,
+            stage_id: None,
+            quantity_ids: Some(vec![
+                "e_ani".to_string(),
+                "e_dmi".to_string(),
+                "e_rotated_dmi".to_string(),
+            ]),
+        },
+    )
+    .await
+    .expect("unmeasured energy query");
+    let Some(ObservationData::Results(res_e)) = obs_e.data else {
+        panic!("expected ResultsSummary");
+    };
+    for q in res_e.latest_scalar.unwrap().quantities {
+        assert_eq!(q.status, QuantityValueStatus::Missing, "{} must be Missing", q.quantity_id);
+        assert!(q.value.is_none(), "{} must have value=None", q.quantity_id);
+    }
+}
+
+#[tokio::test]
+async fn accepted_fem_step_profile_without_trace_is_admitted_with_verified_provenance() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p07-b08"),
+    ));
+
+    // Real production FEM step profile producer (`accepted_solver_profile::step_profile::Capture`),
+    // which intentionally emits `sample.trace == None` (enforced by `validate_snapshot`).
+    let config = fullmag_runner::SolverProfileConfig {
+        enabled: true,
+        persist_artifact: true,
+        emit_engine_log: false,
+        sample_every: 5,
+        sample_interval_wall_ms: 0,
+        max_samples: 64,
+    }
+    .normalized();
+    let mut capture = crate::accepted_solver_profile::step_profile::Capture::new(config);
+    for step in 1..=10 {
+        let stats = fullmag_runner::StepStats {
+            step,
+            time: step as f64 * 1.0e-12,
+            dt: 1.0e-12,
+            wall_time_ns: 900_000,
+            exchange_wall_time_ns: 120_000,
+            demag_wall_time_ns: 520_000,
+            extra_energy_wall_time_ns: 60_000,
+            rhs_wall_time_ns: 150_000,
+            ..fullmag_runner::StepStats::default()
+        };
+        capture.observe(&stats);
+    }
+    capture.finish(None);
+
+    // Persist and reload through the real `accepted_step_profile` receipt validator!
+    let temp = tempfile::tempdir().expect("tempdir for accepted fem profile");
+    let claim = fullmag_application::TaskClaim {
+        run_id: fullmag_application::RunId::parse("run-fem-prof").unwrap(),
+        task_id: fullmag_application::TaskId::parse("task-fem-prof").unwrap(),
+        attempt_id: fullmag_application::AttemptId::parse("att-fem-prof").unwrap(),
+        ownership_epoch: fullmag_application::OwnershipEpoch::new(4).unwrap(),
+        lease: fullmag_application::ResourceLease::new(
+            "cpu",
+            fullmag_application::ResourceKind::Cpu,
+            fullmag_application::ResourceBudget {
+                cpu_millis: 1000,
+                memory_bytes: 1024,
+                gpu_memory_bytes: 0,
+                storage_bytes: 1024,
+            },
+        )
+        .unwrap(),
+    };
+    let identity = crate::accepted_worker_execution_receipt::WorkerExecutionReceiptIdentity {
+        schema_version: "fullmag.accepted_worker_execution.v1".into(),
+        claim,
+        start_message_id: "msg-start-1".into(),
+        start_sequence: 1,
+        case_id: "default".into(),
+        plan_fingerprint: "a".repeat(64),
+    };
+    capture
+        .persist(
+            temp.path(),
+            &identity,
+            crate::accepted_solver_profile::step_profile::Outcome::Completed,
+        )
+        .expect("persist real FEM step profile");
+    let loaded_snapshot = crate::accepted_solver_profile::step_profile::load(
+        temp.path(),
+        &identity,
+        &fullmag_runner::SolverProfileConfig {
+            enabled: true,
+            persist_artifact: true,
+            emit_engine_log: false,
+            sample_every: 5,
+            sample_interval_wall_ms: 0,
+            max_samples: 64,
+        }
+        .normalized(),
+    )
+    .expect("load real FEM step profile")
+    .expect("loaded snapshot");
+    let mut profile_resource: SolverProfileResource =
+        serde_json::from_value(serde_json::to_value(&loaded_snapshot).unwrap())
+            .expect("convert snapshot to SolverProfileResource");
+    profile_resource.revision = 9;
+    profile_resource.state = "enabled".to_string();
+    assert!(
+        profile_resource
+            .latest_samples
+            .iter()
+            .any(|s| s.span_step_count > 0 && s.trace.is_none()),
+        "real FEM step profile MUST have closed sample with trace == None"
+    );
+
+    let mut snap = make_snapshot("sess-b08-fem", 1_700_000_650_000).await;
+    snap.run = Some(make_run_manifest("sess-b08-fem", "run-fem-prof", "completed"));
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 1,
+        completed_stage_indexes: vec![0],
+        stages: vec![make_stage_record(
+            "fem-stage-0",
+            StageLifecycleState::Completed,
+            vec![],
+            None,
+            None,
+        )],
+        stage_statuses: vec![StageLifecycleState::Completed],
+        active_stage_index: None,
+        active_stage_kind: None,
+        runtime_state: RuntimeLifecycleState::Completed,
+    });
+    snap.solver_profile = profile_resource;
+    snap.upsert_scalar_row_with_cache(make_physical_scalar_row(10, 1.0e-11, 0.9));
+    snap.scalar_revision = 1;
+
+    let (ctx, pin) = register_live_session(&state, "sess-b08-fem", snap, true).await;
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        let id = AcceptedLiveScalarIdentity {
+            run_id: "run-fem-prof".to_string(),
+            task_id: "task-fem-prof".to_string(),
+            step_id: "fem-stage-0".to_string(),
+            case_id: "default".to_string(),
+            attempt_id: "att-fem-prof".to_string(),
+            ownership_epoch: 4,
+        };
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(ScalarObservationSource {
+                session_id: "sess-b08-fem".to_string(),
+                run_id: "run-fem-prof".to_string(),
+                request_scope_epoch: pin.request_scope_epoch.clone(),
+                source_step: 10,
+                scalar_revision: 1,
+            }),
+            accepted_live_identity: None,
+            active_live_identity: None,
+            series: Some(CurrentScalarSeries {
+                identity: id,
+                row_revisions: vec![1],
+            }),
+        });
+        let prov = crate::live_accepted_projection::build_accepted_solver_profile_provenance(
+            &s.solver_profile,
+            "run-fem-prof",
+            "task-fem-prof",
+            "fem-stage-0",
+            0,
+            "att-fem-prof",
+            4,
+        )
+        .expect("build verified FEM profile provenance");
+        s.accepted_projection_evidence.solver_profile_provenance = Some(prov);
+    }
+
+    let read_ctx = issue_context(&grants, pin);
+    let expected = extract_live_ref(
+        &state,
+        &ctx,
+        ctx.current_live_state.read().await.as_ref().unwrap(),
+    );
+    assert_eq!(expected.attempt_id.as_deref(), Some("att-fem-prof"));
+
+    // 1. Real FEM step profile with trace==None + verified projection provenance -> ADMITTED!
+    let obs = get_performance(
+        &state,
+        &grants,
+        &read_ctx,
+        &PerformanceQuery {
+            expected: expected.clone(),
+        },
+    )
+    .await
+    .expect("accepted FEM profile must be admitted");
+    assert!(!obs.warnings.contains(&WarningCode::SourceUnverified));
+    let Some(ObservationData::Performance(perf)) = obs.data else {
+        panic!("expected PerformanceSummary for accepted FEM profile");
+    };
+    assert!(perf.profiler_enabled);
+    assert!(perf.window_step_range.is_some());
+    assert!(perf.solver_rate.is_some());
+    let timings = perf.stage_timings_ms.expect("stage timings from FEM profile");
+    assert!(timings.rhs_ms.is_some(), "rhs_total must populate rhs_ms");
+    assert!(
+        timings.integrator_ms.is_none(),
+        "rhs_total must never populate integrator_ms"
+    );
+
+    // 2. Tampering solver_profile after provenance capture -> fails closed with SourceUnverified!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        guard.as_mut().unwrap().solver_profile.latest_samples[0].native_solver_wall_time_ns += 1;
+    }
+    let tampered = get_performance(
+        &state,
+        &grants,
+        &read_ctx,
+        &PerformanceQuery {
+            expected: expected.clone(),
+        },
+    )
+    .await
+    .expect("tampered profile yields Unavailable");
+    assert_eq!(tampered.availability, Availability::Unavailable);
+    assert!(tampered.warnings.contains(&WarningCode::SourceUnverified));
+
+    // 3. Wrong attempt_id on provenance -> fails closed with SourceUnverified!
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        s.solver_profile.latest_samples[0].native_solver_wall_time_ns -= 1;
+        s.accepted_projection_evidence
+            .solver_profile_provenance
+            .as_mut()
+            .unwrap()
+            .attempt_id = "att-wrong".to_string();
+    }
+    let wrong_att = get_performance(
+        &state,
+        &grants,
+        &read_ctx,
+        &PerformanceQuery { expected },
+    )
+    .await
+    .expect("wrong attempt provenance yields Unavailable");
+    assert_eq!(wrong_att.availability, Availability::Unavailable);
+    assert!(wrong_att.warnings.contains(&WarningCode::SourceUnverified));
+}
+
+#[tokio::test]
+async fn completed_multistage_run_preserves_stage_id_in_results() {
+    let state = crate::router_v2::tests::test_app_state();
+    let grants = Arc::new(GrantStore::new_observer(
+        version::instance_id(),
+        sha256_bytes("gw-p07-r17"),
+    ));
+
+    let mut snap = make_snapshot("sess-r17-done", 1_700_000_700_000).await;
+    snap.run = Some(make_run_manifest("sess-r17-done", "run-r17", "completed"));
+    snap.stage_execution = Some(StageExecutionState {
+        total_stages: 2,
+        completed_stage_indexes: vec![0, 1],
+        stages: vec![
+            make_stage_record("stage-init", StageLifecycleState::Completed, vec![], None, None),
+            make_stage_record("stage-final", StageLifecycleState::Completed, vec![], None, None),
+        ],
+        stage_statuses: vec![StageLifecycleState::Completed, StageLifecycleState::Completed],
+        active_stage_index: None,
+        active_stage_kind: None,
+        runtime_state: RuntimeLifecycleState::Completed,
+    });
+    snap.upsert_scalar_row_with_cache(make_physical_scalar_row(50, 5.0e-11, 0.95));
+    snap.scalar_revision = 5;
+
+    let (ctx, pin) = register_live_session(&state, "sess-r17-done", snap, true).await;
+    {
+        let mut guard = ctx.current_live_state.write().await;
+        let s = guard.as_mut().unwrap();
+        let id = make_live_identity("run-r17", "stage-final", "att-r17-2", 2);
+        s.latest_scalar_source = Some(CurrentScalarSourceState {
+            public_source: Some(ScalarObservationSource {
+                session_id: "sess-r17-done".to_string(),
+                run_id: "run-r17".to_string(),
+                request_scope_epoch: pin.request_scope_epoch.clone(),
+                source_step: 50,
+                scalar_revision: 5,
+            }),
+            accepted_live_identity: None,
+            active_live_identity: None,
+            series: Some(CurrentScalarSeries {
+                identity: id,
+                row_revisions: vec![5],
+            }),
+        });
+    }
+
+    let read_ctx = issue_context(&grants, pin);
+    let expected = extract_live_ref(
+        &state,
+        &ctx,
+        ctx.current_live_state.read().await.as_ref().unwrap(),
+    );
+
+    // Unfiltered query on completed run with active_stage_index == None MUST retain proven stage_id!
+    let obs = get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &ResultsQuery {
+            expected: expected.clone(),
+            stage_id: None,
+            quantity_ids: Some(vec!["mx_mean".to_string()]),
+        },
+    )
+    .await
+    .expect("completed run results must succeed");
+    assert_eq!(obs.availability, Availability::Available);
+    let Some(ObservationData::Results(res)) = obs.data else {
+        panic!("expected ResultsSummary");
+    };
+    assert_eq!(res.stage_id.as_deref(), Some("stage-final"));
+    assert!(res.latest_scalar.is_some());
+
+    // Explicit filter for earlier stage returns OtherStage -> latest_scalar=None, stage_id="stage-init".
+    let obs_other = get_results(
+        &state,
+        &grants,
+        &read_ctx,
+        &ResultsQuery {
+            expected,
+            stage_id: Some("stage-init".to_string()),
+            quantity_ids: Some(vec!["mx_mean".to_string()]),
+        },
+    )
+    .await
+    .expect("earlier stage query must succeed");
+    assert_eq!(obs_other.availability, Availability::Unavailable);
+    assert!(obs_other.warnings.contains(&WarningCode::QuantityUnavailable));
 }

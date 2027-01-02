@@ -483,6 +483,96 @@ pub(crate) fn list_limit_approvals(
         .collect())
 }
 
+/// Process-local projection of an active preflight resource-limit confirmation
+/// gate pinned to one attempt (published by `live_accepted_projection` and
+/// cleared immediately on `post_limit_decision` so MCP reads remain inert).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActiveLimitApprovalState {
+    pub approval_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub phase: LimitApprovalPhase,
+    pub status: LimitApprovalStatus,
+    pub revision: u64,
+}
+
+/// Read-only lookup of an active preflight limit confirmation pinned to one
+/// exact `(session_id, run_id, task_id, attempt_id, ownership_epoch)` for
+/// background projection into session memory (R13).
+///
+/// Strictly returns `Ok(None)` when the workspace SQLite database does not
+/// already exist on disk (never auto-creates or repairs SQLite).
+#[allow(dead_code)]
+pub(crate) fn find_active_preflight_limit_approval_at(
+    path: &Path,
+    session_id: &str,
+    run_id: &RunId,
+    task_id: &str,
+    attempt_id: &str,
+    ownership_epoch: u64,
+) -> Result<Option<ActiveLimitApprovalState>, LimitApprovalError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    validate_session_id(session_id)?;
+    let (workspace, _) = Workspace::open(path)?;
+    let policy = LimitsPolicy::load(path)?;
+    let ledger = decode_ledger(workspace.get_kv(&approval_key(run_id))?, run_id)?;
+    Ok(ledger.records.values().find_map(|record| {
+        let matches = record.binding.session_id == session_id
+            && record.binding.phase == LimitApprovalPhase::Preflight
+            && record.binding.claim.run_id == *run_id
+            && record.binding.claim.task_id.as_str() == task_id
+            && record.binding.claim.attempt_id.as_str() == attempt_id
+            && record.binding.claim.ownership_epoch.value() == ownership_epoch
+            && record.resource.policy_revision == policy.revision
+            && record.resource.status == LimitApprovalStatus::AwaitingLimitConfirmation;
+        matches.then(|| ActiveLimitApprovalState {
+            approval_id: record.resource.id.clone(),
+            run_id: run_id.as_str().to_owned(),
+            task_id: task_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            ownership_epoch,
+            phase: record.resource.phase,
+            status: record.resource.status,
+            revision: record.resource.revision,
+        })
+    }))
+}
+
+/// Resolve the workspace limit database (honoring an optional test override)
+/// and look up any active preflight limit confirmation without creating the DB.
+#[allow(dead_code)]
+pub(crate) fn find_active_preflight_limit_approval_for_store(
+    store: &SessionStore,
+    db_override: Option<&Path>,
+    session_id: &str,
+    run_id: &RunId,
+    task_id: &str,
+    attempt_id: &str,
+    ownership_epoch: u64,
+) -> Result<Option<ActiveLimitApprovalState>, LimitApprovalError> {
+    let owned_path;
+    let path = match db_override {
+        Some(override_path) => override_path,
+        None => {
+            owned_path = workspace_limit_database(store)
+                .map_err(|error| LimitApprovalError::Invalid(error.to_string()))?;
+            owned_path.as_path()
+        }
+    };
+    find_active_preflight_limit_approval_at(
+        path,
+        session_id,
+        run_id,
+        task_id,
+        attempt_id,
+        ownership_epoch,
+    )
+}
+
 /// Resolve a public ID to its exact private binding after the caller has
 /// selected the current session and run. Routes must revalidate this binding
 /// against SessionStore before applying a decision.

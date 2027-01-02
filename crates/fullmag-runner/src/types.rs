@@ -1365,6 +1365,70 @@ pub struct StepStats {
     pub mtj_electrical: Option<fullmag_quantities::step_data::MtjElectricalObservablesRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vortex_core: Option<fullmag_quantities::step_data::VortexCoreObservablesRow>,
+    /// Explicit scalar metric keys left at `0.0` by a partial producer because
+    /// the solver did not measure or compute them (e.g., static Tangent Newton
+    /// does not measure `solver_dt`, `max_dm_dt`, `max_h_eff`, `max_h_demag`,
+    /// `e_ani`, `e_dmi`, or `e_rotated_dmi`; direct minimizers do not measure
+    /// `solver_dt` or `max_dm_dt`). Absent/empty means no field is explicitly
+    /// marked unmeasured.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unmeasured_scalars: std::collections::BTreeSet<String>,
+}
+
+impl StepStats {
+    /// Flag one or more scalar metric keys as unmeasured defaults rather than
+    /// physically measured `0.0` values.
+    pub fn mark_unmeasured_scalars(&mut self, keys: &[&str]) {
+        for key in keys {
+            self.unmeasured_scalars.insert((*key).to_string());
+        }
+    }
+
+    /// Canonical production builder used by FEM Tangent Newton (`fem/relax/lagrange.rs`).
+    ///
+    /// Measures `mx, my, mz, e_ex, e_demag, e_ext, e_total, max_torque_Apm,
+    /// max_torque_all_Apm, max_torque_T` (where a measured `0.0` remains genuine)
+    /// and explicitly flags unmeasured default fields so downstream observers
+    /// never fabricate `Verified(0.0)` for `max_dm_dt`, `max_h_eff`,
+    /// `max_h_demag`, `solver_dt`, `e_ani`, `e_dmi`, or `e_rotated_dmi`.
+    pub fn tangent_newton(
+        step: u64,
+        time_s: f64,
+        mean: [f64; 3],
+        energies: [f64; 3],
+        torque_apm: f64,
+        wall_time_ns: u64,
+    ) -> Self {
+        let [mx, my, mz] = mean;
+        let [e_ex, e_demag, e_ext] = energies;
+        let mut stats = Self {
+            step,
+            time: time_s,
+            dt: 0.0,
+            mx,
+            my,
+            mz,
+            e_ex,
+            e_demag,
+            e_ext,
+            e_total: e_ex + e_demag + e_ext,
+            max_torque_Apm: torque_apm,
+            max_torque_all_Apm: torque_apm,
+            max_torque_T: torque_apm * (4e-7 * std::f64::consts::PI),
+            wall_time_ns,
+            ..Default::default()
+        };
+        stats.mark_unmeasured_scalars(&[
+            "solver_dt",
+            "max_dm_dt",
+            "max_h_eff",
+            "max_h_demag",
+            "e_ani",
+            "e_dmi",
+            "e_rotated_dmi",
+        ]);
+        stats
+    }
 }
 
 impl Default for StepStats {
@@ -1552,6 +1616,7 @@ impl Default for StepStats {
             per_object_scalars: HashMap::new(),
             mtj_electrical: None,
             vortex_core: None,
+            unmeasured_scalars: std::collections::BTreeSet::new(),
         }
     }
 }

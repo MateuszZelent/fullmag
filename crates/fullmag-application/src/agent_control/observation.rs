@@ -285,6 +285,7 @@ pub enum WarningCode {
     QuantityUnavailable,
     ScriptSceneDriftUnknown,
     ObjectNotFound,
+    MetricUnrepresented,
 }
 
 // ---------------------------------------------------------------------------
@@ -679,6 +680,14 @@ pub enum StageMetricName {
     Steps,
     #[serde(rename = "numerical_stagnation")]
     NumericalStagnation,
+    #[serde(rename = "representability_stationary")]
+    RepresentabilityStationary,
+    #[serde(rename = "max_residual_l2")]
+    MaxResidualL2,
+    #[serde(rename = "residual_relative_l2")]
+    ResidualRelativeL2,
+    #[serde(rename = "ksp_residual_norm")]
+    KspResidualNorm,
 }
 
 impl StageMetricName {
@@ -689,7 +698,12 @@ impl StageMetricName {
             Self::MaxRhsNormPerS => "1/s",
             Self::TotalEnergyPlateauRangeJ => "J",
             Self::RelaxationTimeS => "s",
-            Self::Steps | Self::NumericalStagnation => "1",
+            Self::Steps
+            | Self::NumericalStagnation
+            | Self::RepresentabilityStationary
+            | Self::MaxResidualL2
+            | Self::ResidualRelativeL2
+            | Self::KspResidualNorm => "1",
         }
     }
 }
@@ -783,6 +797,8 @@ pub struct RateMeasurement {
 pub struct StageTimingsMs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_step_ms: Option<FiniteF64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhs_ms: Option<FiniteF64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_ms: Option<FiniteF64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

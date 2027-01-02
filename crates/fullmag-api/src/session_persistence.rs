@@ -407,6 +407,7 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             scalar_rows: value.scalar_rows,
             physical_scalar_cache,
             latest_scalar_source: None,
+            accepted_projection_evidence: Default::default(),
             engine_log: value.engine_log,
             solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
             quantities: value.quantities,

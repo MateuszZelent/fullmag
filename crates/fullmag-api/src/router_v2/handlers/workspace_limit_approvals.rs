@@ -124,7 +124,8 @@ pub(crate) async fn post_limit_decision(
         .clone()
         .ok_or_else(|| ApiError::not_found("there is no accepted session store"))?;
     let path = workspace_db_path(&state)?;
-    tokio::task::spawn_blocking(move || {
+    let state_for_sync = Arc::clone(&state);
+    let applied = tokio::task::spawn_blocking(move || {
         let store = SessionStore::open_existing(root)
             .map_err(|error| ApiError::internal(error.to_string()))?;
         let fence =
@@ -141,10 +142,35 @@ pub(crate) async fn post_limit_decision(
             decision.action,
         )
         .map_err(approval_error)?;
-        Ok(Json(applied.resource))
+        Ok::<_, ApiError>(applied)
     })
     .await
-    .map_err(|error| ApiError::internal(format!("write limit decision: {error}")))?
+    .map_err(|error| ApiError::internal(format!("write limit decision: {error}")))??;
+
+    // Immediately synchronize in-memory session state when a preflight gate leaves
+    // `AwaitingLimitConfirmation`, so inert readers never wait for the next poll tick (R13).
+    if applied.resource.status != LimitApprovalStatus::AwaitingLimitConfirmation {
+        let mut current = state_for_sync.current_live_state.write().await;
+        if let Some(snapshot) = current.as_mut() {
+            let matches_active = snapshot
+                .accepted_projection_evidence
+                .active_limit_approval
+                .as_ref()
+                .is_some_and(|active| {
+                    active.approval_id == applied.resource.id
+                        || (active.run_id == applied.binding.claim.run_id.as_str()
+                            && active.task_id == applied.binding.claim.task_id.as_str()
+                            && active.attempt_id == applied.binding.claim.attempt_id.as_str()
+                            && active.ownership_epoch == applied.binding.claim.ownership_epoch.value())
+                });
+            if matches_active {
+                snapshot.accepted_projection_evidence.active_limit_approval = None;
+                snapshot.state_version = snapshot.state_version.wrapping_add(1);
+            }
+        }
+    }
+
+    Ok(Json(applied.resource))
 }
 
 async fn current_accepted_run_id(state: &AppState) -> Result<Option<RunId>, ApiError> {

@@ -34,6 +34,8 @@ pub async fn submit_fdm_bloch_job(
     State(state): State<Arc<AppState>>,
     Json(request): Json<FdmBlochRequest>,
 ) -> Result<(StatusCode, Json<FdmBlochJob>), ApiError> {
+    let _compiled_verification_guard =
+        crate::compiled_verification_lock::acquire_compute_admission_guard()?;
     let job = fdm_bloch::submit(&state, request).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
