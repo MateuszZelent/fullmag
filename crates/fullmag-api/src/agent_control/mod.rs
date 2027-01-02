@@ -8,9 +8,12 @@ pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod config;
 pub(crate) mod context;
+pub(crate) mod diagnostics;
 pub(crate) mod execution;
 pub(crate) mod issuer;
 pub(crate) mod model;
+pub(crate) mod performance;
+pub(crate) mod results;
 pub(crate) mod script;
 pub(crate) mod session;
 pub(crate) mod solver;
@@ -23,3 +26,5 @@ mod authoring_read_tests;
 mod context_tests;
 #[cfg(test)]
 mod execution_tests;
+#[cfg(test)]
+mod observation_tests;
