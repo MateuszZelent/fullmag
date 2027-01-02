@@ -6701,41 +6701,53 @@ async fn serve_api() {
     };
 
     let draft_state = (!runtime_diagnostic_only).then(|| state.clone());
-    let mcp_control_handle = if runtime_diagnostic_only {
-        None
-    } else if let agent_control::config::McpRuntimeConfig::ObserverV1(settings) =
-        mcp_runtime_config
-    {
-        let mcp_grants = Arc::new(agent_control::auth::GrantStore::new_observer(
-            router_v2::middleware::version::instance_id(),
-            settings.gateway_token_sha256,
-        ));
-        let mcp_audit = Arc::new(agent_control::audit::AuditRing::new());
-        match agent_control::issuer::bind_and_spawn(
-            state.clone(),
-            mcp_grants,
-            mcp_audit,
-            agent_control::issuer::ControlServerConfig {
-                socket_path: settings.control_socket_path,
-                control_token_sha256: settings.control_token_sha256,
-                #[cfg(test)]
-                allow_self_pid_for_test: false,
-            },
-        ) {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                eprintln!("[fullmag-api] startup MCP control socket error: {error}");
-                std::process::exit(1);
-            }
+    let (mcp_ingress, mcp_control_handle) = match mcp_runtime_config {
+        agent_control::config::McpRuntimeConfig::Off => {
+            (agent_control::ingress::McpIngress::Off, None)
         }
-    } else {
-        None
+        agent_control::config::McpRuntimeConfig::ObserverV1(settings) => {
+            let mcp_grants = Arc::new(agent_control::auth::GrantStore::new_observer(
+                router_v2::middleware::version::instance_id(),
+                settings.gateway_token_sha256,
+            ));
+            let mcp_audit = Arc::new(agent_control::audit::AuditRing::new());
+            let runtime = agent_control::ingress::McpIngressRuntime::new(
+                state.clone(),
+                mcp_grants.clone(),
+                mcp_audit.clone(),
+                settings.public_port,
+                runtime_diagnostic_only,
+            );
+            let handle = if runtime_diagnostic_only {
+                None
+            } else {
+                match agent_control::issuer::bind_and_spawn(
+                    state.clone(),
+                    mcp_grants,
+                    mcp_audit,
+                    agent_control::issuer::ControlServerConfig {
+                        socket_path: settings.control_socket_path,
+                        control_token_sha256: settings.control_token_sha256,
+                        #[cfg(test)]
+                        allow_self_pid_for_test: false,
+                    },
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        eprintln!("[fullmag-api] startup MCP control socket error: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            };
+            (agent_control::ingress::McpIngress::ObserverV1(runtime), handle)
+        }
     };
-    let app = build_full_api_router(
+    let app = build_full_api_router_with_mcp(
         state,
         api_auth_token,
         static_web_root.as_deref(),
         runtime_diagnostic_only,
+        mcp_ingress,
     );
 
     let result = axum::serve(listener, app)
@@ -6775,12 +6787,48 @@ pub(crate) fn build_full_api_router(
     )
 }
 
+pub(crate) fn build_full_api_router_with_mcp(
+    state: Arc<AppState>,
+    api_auth_token: Option<Arc<str>>,
+    static_web_root: Option<&Path>,
+    runtime_diagnostic_only: bool,
+    mcp_ingress: agent_control::ingress::McpIngress,
+) -> Router {
+    let cors = router_v2::middleware::cors::cors_layer_for_mode(state.server_config.server_mode);
+    build_full_api_router_with_cors_and_mcp(
+        state,
+        api_auth_token,
+        static_web_root,
+        runtime_diagnostic_only,
+        cors,
+        mcp_ingress,
+    )
+}
+
 pub(crate) fn build_full_api_router_with_cors(
     state: Arc<AppState>,
     api_auth_token: Option<Arc<str>>,
     static_web_root: Option<&Path>,
     runtime_diagnostic_only: bool,
     cors: tower_http::cors::CorsLayer,
+) -> Router {
+    build_full_api_router_with_cors_and_mcp(
+        state,
+        api_auth_token,
+        static_web_root,
+        runtime_diagnostic_only,
+        cors,
+        agent_control::ingress::McpIngress::Off,
+    )
+}
+
+pub(crate) fn build_full_api_router_with_cors_and_mcp(
+    state: Arc<AppState>,
+    api_auth_token: Option<Arc<str>>,
+    static_web_root: Option<&Path>,
+    runtime_diagnostic_only: bool,
+    cors: tower_http::cors::CorsLayer,
+    mcp_ingress: agent_control::ingress::McpIngress,
 ) -> Router {
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -6841,7 +6889,20 @@ pub(crate) fn build_full_api_router_with_cors(
         // ── Feature flags (diagnostics) ──────────────────────────────
         .route("/v2/platform/docs/physics", get(list_physics_docs))
         // ── Professional session-scoped API (v2) ───────────────────────
-        .merge(router_v2::build_v2_router());
+        .merge(router_v2::build_v2_router())
+        // ── Non-browser MCP observer protocol (exact /v2/mcp, outside OpenAPI) ──
+        .route_service(
+            agent_control::ingress::MCP_EXACT_PATH,
+            agent_control::ingress::McpRouteService::new(mcp_ingress.clone()),
+        )
+        .route(
+            "/v2/mcp/",
+            axum::routing::any(agent_control::ingress::mcp_subpath_not_found),
+        )
+        .route(
+            "/v2/mcp/*rest",
+            axum::routing::any(agent_control::ingress::mcp_subpath_not_found),
+        );
 
     let app = merge_live_retirement_routes(maybe_merge_swagger_ui(app), state.clone())
         .layer(DefaultBodyLimit::max(LOCAL_BRIDGE_BODY_LIMIT_BYTES));
@@ -6850,6 +6911,7 @@ pub(crate) fn build_full_api_router_with_cors(
         expected_token: api_auth_token,
         server_mode: state.server_config.server_mode,
         static_ui_enabled: state.server_config.static_ui_enabled,
+        mcp_auth: mcp_ingress.auth_state(),
     };
     let effective_static_web_root = if state.server_config.static_ui_enabled {
         static_web_root
@@ -6877,6 +6939,10 @@ pub(crate) fn build_full_api_router_with_cors(
             router_v2::middleware::request_id::request_id_middleware,
         ))
         .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
+            mcp_ingress,
+            agent_control::ingress::mcp_outer_ingress_guard_middleware,
+        ))
     } else {
         let app_template = attach_static_web_fallback(app, effective_static_web_root);
         router_v2::middleware::session_target::wrap_with_session_target(app_template, state)
@@ -6895,6 +6961,10 @@ pub(crate) fn build_full_api_router_with_cors(
                 router_v2::middleware::request_id::request_id_middleware,
             ))
             .layer(cors)
+            .layer(axum::middleware::from_fn_with_state(
+                mcp_ingress,
+                agent_control::ingress::mcp_outer_ingress_guard_middleware,
+            ))
     }
 }
 

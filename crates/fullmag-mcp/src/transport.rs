@@ -11,6 +11,9 @@
 //! - Hard 64 KiB (`65 536 B`) UTF-8 output limit on the ACTUAL HTTP response body
 //!   emitted by `rmcp 3.17.1` before releasing the first byte to the client (B05).
 
+use crate::limits::{
+    MAX_CONCURRENT_RPCS_PER_GRANT, MAX_CONCURRENT_RPCS_PER_PROCESS, MAX_REQUEST_TIMEOUT_SECS,
+};
 use crate::pagination::build_rmcp_list_tools_result;
 use crate::protocol::{
     validate_request, ProtocolRejection, ValidatedRequest, HEADER_MCP_NAME,
@@ -20,7 +23,7 @@ use crate::wire::{
     build_rmcp_call_tool_response, encode_error, serialize_rmcp_call_tool_jsonrpc, RequestId,
 };
 use bytes::Bytes;
-use fullmag_application::agent_control::{ReadContext, ReadError};
+use fullmag_application::agent_control::{GrantId, ReadContext, ReadError};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::combinators::BoxBody;
@@ -40,12 +43,14 @@ use rmcp::transport::streamable_http_server::tower::{
 use rmcp::RoleServer;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tower_service::Service;
 
 /// Maximum accepted decoded request body size on the MCP route (32 KiB).
@@ -71,6 +76,47 @@ pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE: i32 = -32022;
 
 /// Concrete boxed HTTP response body emitted by `McpService`.
 pub type McpBody = BoxBody<Bytes, Infallible>;
+
+/// Synchronous, fail-closed grant-liveness re-check invoked by [`McpService`]
+/// both before dispatch and again AFTER `rmcp` response serialization
+/// (immediately before emitting the first HTTP byte across `tools/call`,
+/// `tools/list`, `server/discover`, and `initialize`). Returning `false`
+/// discards all serialized bytes and returns HTTP `401 Unauthorized` with zero
+/// domain payload.
+pub type GrantLivenessCheck = Arc<dyn Fn(&GrantId) -> bool + Send + Sync>;
+
+/// Runtime enforcement configuration for [`McpService`] (per-grant and
+/// per-process concurrency caps, end-to-end request + serialization timeout,
+/// and optional post-serialization grant liveness re-check).
+#[derive(Clone)]
+pub struct McpTransportConfig {
+    pub max_concurrent_per_grant: usize,
+    pub max_concurrent_per_process: usize,
+    pub request_timeout: Duration,
+    pub grant_liveness: Option<GrantLivenessCheck>,
+}
+
+impl std::fmt::Debug for McpTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpTransportConfig")
+            .field("max_concurrent_per_grant", &self.max_concurrent_per_grant)
+            .field("max_concurrent_per_process", &self.max_concurrent_per_process)
+            .field("request_timeout", &self.request_timeout)
+            .field("has_grant_liveness", &self.grant_liveness.is_some())
+            .finish()
+    }
+}
+
+impl Default for McpTransportConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_per_grant: MAX_CONCURRENT_RPCS_PER_GRANT,
+            max_concurrent_per_process: MAX_CONCURRENT_RPCS_PER_PROCESS,
+            request_timeout: Duration::from_secs(MAX_REQUEST_TIMEOUT_SECS),
+            grant_liveness: None,
+        }
+    }
+}
 
 /// Wire compatibility profile exposed by `McpService`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -412,6 +458,74 @@ fn map_tool_service_error(
     }
 }
 
+#[derive(Default)]
+struct ConcurrencyState {
+    in_flight_total: usize,
+    in_flight_per_grant: HashMap<GrantId, usize>,
+}
+
+struct ConcurrencyLimiter {
+    max_per_grant: usize,
+    max_per_process: usize,
+    state: Mutex<ConcurrencyState>,
+}
+
+impl ConcurrencyLimiter {
+    fn new(max_per_grant: usize, max_per_process: usize) -> Self {
+        Self {
+            max_per_grant: max_per_grant.max(1),
+            max_per_process: max_per_process.max(1),
+            state: Mutex::new(ConcurrencyState::default()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, grant_id: Option<GrantId>) -> Result<ConcurrencyPermit, ()> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_flight_total >= self.max_per_process {
+            return Err(());
+        }
+        if let Some(ref gid) = grant_id {
+            let current = guard.in_flight_per_grant.get(gid).copied().unwrap_or(0);
+            if current >= self.max_per_grant {
+                return Err(());
+            }
+            guard.in_flight_per_grant.insert(gid.clone(), current + 1);
+        }
+        guard.in_flight_total += 1;
+        Ok(ConcurrencyPermit {
+            limiter: Arc::clone(self),
+            grant_id,
+        })
+    }
+}
+
+struct ConcurrencyPermit {
+    limiter: Arc<ConcurrencyLimiter>,
+    grant_id: Option<GrantId>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.in_flight_total = guard.in_flight_total.saturating_sub(1);
+        if let Some(ref gid) = self.grant_id {
+            if let Some(count) = guard.in_flight_per_grant.get_mut(gid) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.in_flight_per_grant.remove(gid);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum InnerStreamable {
     Modern2026(StreamableHttpService<RmcpToolAdapter, NeverSessionManager>),
@@ -423,10 +537,48 @@ enum InnerStreamable {
 pub struct McpService {
     profile: WireProfile,
     inner: InnerStreamable,
+    limiter: Arc<ConcurrencyLimiter>,
+    request_timeout: Duration,
+    grant_liveness: Option<GrantLivenessCheck>,
 }
 
-/// Construct an isolated Tower service for the configured MCP wire profile.
+impl McpService {
+    /// Attach a synchronous grant-liveness re-check invoked before dispatch and
+    /// immediately before releasing ANY serialized HTTP response.
+    pub fn with_grant_liveness_check(mut self, check: GrantLivenessCheck) -> Self {
+        self.grant_liveness = Some(check);
+        self
+    }
+
+    /// Override the end-to-end observer request + serialization timeout (default `2 s`).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Override per-grant and per-process concurrency caps (defaults: `2` and `8`).
+    pub fn with_concurrency_limits(
+        mut self,
+        max_per_grant: usize,
+        max_per_process: usize,
+    ) -> Self {
+        self.limiter = Arc::new(ConcurrencyLimiter::new(max_per_grant, max_per_process));
+        self
+    }
+}
+
+/// Construct an isolated Tower service for the configured MCP wire profile using
+/// default pilot limits (`2/grant`, `8/process`, `2 s` timeout).
 pub fn build_transport(profile: WireProfile, service: Arc<dyn ToolService>) -> McpService {
+    build_transport_with_config(profile, service, McpTransportConfig::default())
+}
+
+/// Construct an isolated Tower service with explicit runtime enforcement options.
+pub fn build_transport_with_config(
+    profile: WireProfile,
+    service: Arc<dyn ToolService>,
+    transport_config: McpTransportConfig,
+) -> McpService {
     let adapter = RmcpToolAdapter { profile, service };
     let mut config = StreamableHttpServerConfig::default();
     config.json_response = true;
@@ -467,7 +619,16 @@ pub fn build_transport(profile: WireProfile, service: Arc<dyn ToolService>) -> M
         }
     };
 
-    McpService { profile, inner }
+    McpService {
+        profile,
+        inner,
+        limiter: Arc::new(ConcurrencyLimiter::new(
+            transport_config.max_concurrent_per_grant,
+            transport_config.max_concurrent_per_process,
+        )),
+        request_timeout: transport_config.request_timeout,
+        grant_liveness: transport_config.grant_liveness,
+    }
 }
 
 impl<RequestBody> Service<Request<RequestBody>> for McpService
@@ -486,9 +647,31 @@ where
     fn call(&mut self, req: Request<RequestBody>) -> Self::Future {
         let profile = self.profile;
         let inner = self.inner.clone();
+        let limiter = Arc::clone(&self.limiter);
+        let request_timeout = self.request_timeout;
+        let grant_liveness = self.grant_liveness.clone();
 
         Box::pin(async move {
             let (mut parts, body) = req.into_parts();
+
+            // 0. Pre-dispatch grant liveness check when configured: fail closed
+            //    with HTTP 401 before touching permits or parsing the body.
+            let grant_id = parts
+                .extensions
+                .get::<ReadContext>()
+                .map(|ctx| ctx.grant_id.clone());
+            let request_id_for_timeout = parts
+                .extensions
+                .get::<ReadContext>()
+                .map(|ctx| ctx.request_id.clone());
+            if let Some(ref check) = grant_liveness {
+                let Some(ref gid) = grant_id else {
+                    return Ok(unauthorized_http_response());
+                };
+                if !check(gid) {
+                    return Ok(unauthorized_http_response());
+                }
+            }
 
             // 1. Pilot Streamable HTTP is POST-only; authenticated GET returns 405.
             if parts.method != Method::POST {
@@ -521,118 +704,159 @@ where
                 }
             }
 
-            // 5. Enforce 32 KiB streaming body limit even for unknown-length streams.
-            let raw_bytes = match read_bounded_body(body, MAX_REQUEST_BODY_BYTES).await {
-                Ok(bytes) => bytes,
-                Err(ReadBodyFailure::TooLarge) => {
-                    return Ok(simple_http_error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "request body exceeds 32 KiB limit",
-                    ));
-                }
-                Err(ReadBodyFailure::StreamError(msg)) => {
-                    return Ok(jsonrpc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        Value::Null,
-                        -32700,
-                        format!("failed to read request body: {msg}"),
-                        None,
-                    ));
-                }
+            // 5. Acquire per-grant (2) and per-process (8) concurrency permits held
+            //    across the ENTIRE request lifetime (cleanly released on return,
+            //    timeout, or future drop/cancel).
+            let _permit = match limiter.try_acquire(grant_id.clone()) {
+                Ok(permit) => permit,
+                Err(()) => return Ok(too_many_requests_response()),
             };
 
-            // 6. Parse single JSON-RPC 2.0 object and validate headers/protocol BEFORE dispatch.
-            let parsed: Value = match serde_json::from_slice(&raw_bytes) {
-                Ok(value) => value,
-                Err(_) => {
-                    return Ok(jsonrpc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        Value::Null,
-                        -32700,
-                        "Parse error: invalid JSON payload",
-                        None,
-                    ));
-                }
-            };
+            let validated_slot: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+            let validated_slot_inner = Arc::clone(&validated_slot);
 
-            let validated = match validate_request(profile, &parts.headers, &parsed) {
-                Ok(valid) => valid,
-                Err(rejection) => return Ok(protocol_rejection_response(rejection)),
-            };
-
-            // If Mcp-Name matched via strict percent-decoding of a plain ASCII name,
-            // forward the validated canonical ASCII value so rmcp's internal header
-            // check agrees cleanly with our pre-dispatch validator.
-            if let Some(ref canonical_name) = validated.normalized_ascii_mcp_name {
-                if let Ok(header_val) = HeaderValue::from_str(canonical_name) {
-                    parts
-                        .headers
-                        .insert(HeaderName::from_static(HEADER_MCP_NAME), header_val);
-                }
-            }
-
-            // 7. Lift upstream extensions into Arc<http::Extensions> + attach per-request
-            //    HTTP rejection slot so ToolServiceError::{Unauthorized,Forbidden} surface
-            //    as HTTP 401/403 with zero data.
-            let upstream_extensions = Arc::new(std::mem::take(&mut parts.extensions));
-            let rejection_slot = HttpRejectionSlot::default();
-            parts.extensions.insert(Arc::clone(&upstream_extensions));
-            parts.extensions.insert(rejection_slot.clone());
-
-            let reconstructed = Request::from_parts(parts, Full::new(raw_bytes));
-
-            let response = match inner {
-                InnerStreamable::Modern2026(mut svc) => svc
-                    .call(reconstructed)
-                    .await
-                    .expect("StreamableHttpService error is Infallible"),
-                InnerStreamable::Dual(mut svc) => svc
-                    .call(reconstructed)
-                    .await
-                    .expect("StreamableHttpService error is Infallible"),
-            };
-
-            // 8. Surface explicit HTTP 401/403 rejections from ToolService fail-closed
-            //    with zero body data (never downgrading to a 200 JSON-RPC error).
-            if let Some(http_rej) = rejection_slot.take() {
-                return Ok(match http_rej {
-                    HttpRejection::Unauthorized => unauthorized_http_response(),
-                    HttpRejection::Forbidden => forbidden_http_response(),
-                });
-            }
-
-            // 9. Hard 64 KiB (65 536 B) UTF-8 wire-budget enforcement on the ACTUAL
-            //    serialized HTTP response body emitted by rmcp BEFORE sending the first byte.
-            let (mut resp_parts, resp_body) = response.into_parts();
-            resp_parts.headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
-            if profile == WireProfile::Modern2026 {
-                resp_parts.headers.remove(HEADER_MCP_SESSION_ID);
-            }
-
-            match read_bounded_body(resp_body, MAX_RESPONSE_WIRE_BYTES).await {
-                Ok(wire_bytes) => {
-                    resp_parts.headers.remove(header::TRANSFER_ENCODING);
-                    if let Ok(len_header) = HeaderValue::from_str(&wire_bytes.len().to_string()) {
-                        resp_parts.headers.insert(header::CONTENT_LENGTH, len_header);
+            // 6. Execute bounded body read, protocol validation, rmcp dispatch, and
+            //    bounded 64 KiB response serialization under the 2s observer timeout.
+            let work = async move {
+                let raw_bytes = match read_bounded_body(body, MAX_REQUEST_BODY_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(ReadBodyFailure::TooLarge) => {
+                        return simple_http_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "request body exceeds 32 KiB limit",
+                        );
                     }
-                    let boxed = Full::new(wire_bytes).map_err(|never| match never {}).boxed();
-                    Ok(Response::from_parts(resp_parts, boxed))
+                    Err(ReadBodyFailure::StreamError(msg)) => {
+                        return jsonrpc_error_response(
+                            StatusCode::BAD_REQUEST,
+                            Value::Null,
+                            -32700,
+                            format!("failed to read request body: {msg}"),
+                            None,
+                        );
+                    }
+                };
+
+                let parsed: Value = match serde_json::from_slice(&raw_bytes) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return jsonrpc_error_response(
+                            StatusCode::BAD_REQUEST,
+                            Value::Null,
+                            -32700,
+                            "Parse error: invalid JSON payload",
+                            None,
+                        );
+                    }
+                };
+
+                let validated = match validate_request(profile, &parts.headers, &parsed) {
+                    Ok(valid) => valid,
+                    Err(rejection) => return protocol_rejection_response(rejection),
+                };
+
+                {
+                    let mut slot = validated_slot_inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Some((validated.method.clone(), validated.rpc_id.clone()));
                 }
-                Err(ReadBodyFailure::TooLarge) => Ok(response_wire_overflow_response(
-                    &validated,
-                    &upstream_extensions,
-                )),
-                Err(ReadBodyFailure::StreamError(msg)) => Ok(jsonrpc_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    validated.rpc_id,
-                    -32603,
-                    format!("failed to serialize MCP response: {msg}"),
-                    None,
-                )),
+
+                // If Mcp-Name matched via strict percent-decoding of a plain ASCII name,
+                // forward the validated canonical ASCII value so rmcp's internal header
+                // check agrees cleanly with our pre-dispatch validator.
+                if let Some(ref canonical_name) = validated.normalized_ascii_mcp_name {
+                    if let Ok(header_val) = HeaderValue::from_str(canonical_name) {
+                        parts
+                            .headers
+                            .insert(HeaderName::from_static(HEADER_MCP_NAME), header_val);
+                    }
+                }
+
+                // Lift upstream extensions into Arc<http::Extensions> + attach per-request
+                // HTTP rejection slot so ToolServiceError::{Unauthorized,Forbidden} surface
+                // as HTTP 401/403 with zero data.
+                let upstream_extensions = Arc::new(std::mem::take(&mut parts.extensions));
+                let rejection_slot = HttpRejectionSlot::default();
+                parts.extensions.insert(Arc::clone(&upstream_extensions));
+                parts.extensions.insert(rejection_slot.clone());
+
+                let reconstructed = Request::from_parts(parts, Full::new(raw_bytes));
+
+                let response = match inner {
+                    InnerStreamable::Modern2026(mut svc) => svc
+                        .call(reconstructed)
+                        .await
+                        .expect("StreamableHttpService error is Infallible"),
+                    InnerStreamable::Dual(mut svc) => svc
+                        .call(reconstructed)
+                        .await
+                        .expect("StreamableHttpService error is Infallible"),
+                };
+
+                // Surface explicit HTTP 401/403 rejections from ToolService fail-closed
+                // with zero body data (never downgrading to a 200 JSON-RPC error).
+                if let Some(http_rej) = rejection_slot.take() {
+                    return match http_rej {
+                        HttpRejection::Unauthorized => unauthorized_http_response(),
+                        HttpRejection::Forbidden => forbidden_http_response(),
+                    };
+                }
+
+                // Hard 64 KiB (65 536 B) UTF-8 wire-budget enforcement on the ACTUAL
+                // serialized HTTP response body emitted by rmcp BEFORE sending the first byte.
+                let (mut resp_parts, resp_body) = response.into_parts();
+                resp_parts.headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+                if profile == WireProfile::Modern2026 {
+                    resp_parts.headers.remove(HEADER_MCP_SESSION_ID);
+                }
+
+                match read_bounded_body(resp_body, MAX_RESPONSE_WIRE_BYTES).await {
+                    Ok(wire_bytes) => {
+                        resp_parts.headers.remove(header::TRANSFER_ENCODING);
+                        if let Ok(len_header) = HeaderValue::from_str(&wire_bytes.len().to_string()) {
+                            resp_parts.headers.insert(header::CONTENT_LENGTH, len_header);
+                        }
+                        let boxed = Full::new(wire_bytes).map_err(|never| match never {}).boxed();
+                        Response::from_parts(resp_parts, boxed)
+                    }
+                    Err(ReadBodyFailure::TooLarge) => {
+                        response_wire_overflow_response(&validated, &upstream_extensions)
+                    }
+                    Err(ReadBodyFailure::StreamError(msg)) => jsonrpc_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        validated.rpc_id,
+                        -32603,
+                        format!("failed to serialize MCP response: {msg}"),
+                        None,
+                    ),
+                }
+            };
+
+            let response = match tokio::time::timeout(request_timeout, work).await {
+                Ok(resp) => resp,
+                Err(_elapsed) => {
+                    let meta = validated_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    timeout_response(meta, request_id_for_timeout.as_deref())
+                }
+            };
+
+            // 7. Final post-serialization grant-liveness re-check right before
+            //    releasing ANY HTTP response (covers tools/call, tools/list,
+            //    server/discover, initialize, overflow, and timeout).
+            if let (Some(ref check), Some(ref gid)) = (&grant_liveness, &grant_id) {
+                if !check(gid) {
+                    return Ok(unauthorized_http_response());
+                }
             }
+
+            Ok(response)
         })
     }
 }
@@ -757,6 +981,77 @@ fn response_wire_overflow_response(
             "code": "result_too_large",
             "max_bytes": MAX_RESPONSE_WIRE_BYTES,
         })),
+    )
+}
+
+fn too_many_requests_response() -> Response<McpBody> {
+    let payload = Bytes::from_static(br#"{"error":"too_many_requests","retry_after_seconds":1}"#);
+    let len = payload.len();
+    let body = Full::new(payload).map_err(|never| match never {}).boxed();
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::RETRY_AFTER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .body(body)
+        .expect("429 response must build")
+}
+
+fn timeout_response(
+    validated_meta: Option<(String, Value)>,
+    request_id: Option<&str>,
+) -> Response<McpBody> {
+    if let Some((method, rpc_id)) = validated_meta {
+        if method == "tools/call" {
+            if let Some(req_id) = request_id {
+                if let Ok(parsed_id) = RequestId::from_json_value(&rpc_id) {
+                    let err = ReadError::ObservationBusy {
+                        retry_after_ms: Some(1_000),
+                    };
+                    if let Ok(err_wire) = encode_error(parsed_id.clone(), req_id, &err) {
+                        if let Ok(payload) = serialize_rmcp_call_tool_jsonrpc(
+                            &parsed_id,
+                            err_wire.text_json,
+                            err_wire.structured_content,
+                            true,
+                        ) {
+                            if payload.len() <= MAX_RESPONSE_WIRE_BYTES {
+                                let len = payload.len();
+                                let body = Full::new(Bytes::from(payload))
+                                    .map_err(|never| match never {})
+                                    .boxed();
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .header(header::CONTENT_LENGTH, len.to_string())
+                                    .body(body)
+                                    .expect("bounded timeout response must build");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut resp = jsonrpc_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rpc_id,
+            -32603,
+            "observation_busy: observer request exceeded timeout",
+            Some(json!({
+                "code": "observation_busy",
+                "retry_after_ms": 1_000,
+            })),
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    }
+
+    simple_http_error(
+        StatusCode::REQUEST_TIMEOUT,
+        "observer request body exceeded timeout",
     )
 }
 

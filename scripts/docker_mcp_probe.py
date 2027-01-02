@@ -395,6 +395,7 @@ def validate_group_ownership(
     expected_project: str | None = None,
     observed_container: Mapping[str, object] | None = None,
     registry_record: Mapping[str, object] | None = None,
+    expected_service: str = "backend",
 ) -> None:
     """Enforce exact Compose group, source bind, and worktree registry ownership."""
     project = identity.get("project_name")
@@ -431,10 +432,10 @@ def validate_group_ownership(
         config = observed_container.get("Config")
         labels = config.get("Labels") if isinstance(config, Mapping) else None
         if not isinstance(labels, Mapping):
-            raise BuildControlError("Observed backend container has no Compose labels")
+            raise BuildControlError(f"Observed {expected_service} container has no Compose labels")
         expected_labels = {
             "com.docker.compose.project": project,
-            "com.docker.compose.service": "backend",
+            "com.docker.compose.service": expected_service,
             "org.fullmag.compose.project": project,
             "org.fullmag.source.project-id": project_id,
             "org.fullmag.source.worktree-id": worktree_id,
@@ -447,15 +448,16 @@ def validate_group_ownership(
                 )
         validate_source_labels(observed_container, identity)
 
-        env_map = codegen._environment(observed_container)
-        env_root = env_map.get("FULLMAG_SOURCE_HOST_ROOT")
-        if env_root != source_root:
-            raise BuildControlError(
-                f"Foreign source root environment rejected: {env_root!r} != {source_root!r}"
-            )
+        if expected_service == "backend":
+            env_map = codegen._environment(observed_container)
+            env_root = env_map.get("FULLMAG_SOURCE_HOST_ROOT")
+            if env_root != source_root:
+                raise BuildControlError(
+                    f"Foreign source root environment rejected: {env_root!r} != {source_root!r}"
+                )
         mounts = observed_container.get("Mounts")
         if not isinstance(mounts, list):
-            raise BuildControlError("Observed backend container has no mount inventory")
+            raise BuildControlError(f"Observed {expected_service} container has no mount inventory")
         source_mounts = [
             row for row in mounts
             if isinstance(row, Mapping) and row.get("Destination") == "/opt/fullmag/source"
@@ -469,10 +471,27 @@ def validate_group_ownership(
             raise BuildControlError(
                 "Foreign or writable /opt/fullmag/source bind mount rejected"
             )
+        if expected_service == "frontend":
+            expected_scripts_src = str(Path(source_root) / "apps" / "control-room" / "scripts")
+            scripts_dest = "/state/development/workspace/apps/control-room/scripts"
+            scripts_mounts = [
+                row for row in mounts
+                if isinstance(row, Mapping) and row.get("Destination") == scripts_dest
+            ]
+            if (
+                len(scripts_mounts) != 1
+                or scripts_mounts[0].get("Type") != "bind"
+                or scripts_mounts[0].get("RW") is not False
+                or scripts_mounts[0].get("Source") != expected_scripts_src
+            ):
+                raise BuildControlError(
+                    "Foreign or writable frontend scripts bind mount rejected"
+                )
 
 
-def _select_backend_container(
+def _select_service_container(
     control: BuildControl,
+    service: str,
     *,
     capture_fn=None,
     inspect_fn=None,
@@ -487,18 +506,32 @@ def _select_backend_container(
         "--filter",
         "label=com.docker.compose.project=" + control.project,
         "--filter",
-        "label=com.docker.compose.service=backend",
+        "label=com.docker.compose.service=" + service,
     ).stdout.decode("utf-8", "strict").split()
     if not listed:
         return None
     if len(listed) != 1 or re.fullmatch(r"[0-9a-f]{64}", listed[0]) is None:
         raise BuildControlError(
-            "MCP checks require at most one identified backend container in the selected Compose group"
+            f"MCP checks require at most one identified {service} container in the selected Compose group"
         )
     document = inspect_container(listed[0])
     if document.get("Id") != listed[0]:
-        raise BuildControlError("Inspected backend container identity changed during selection")
+        raise BuildControlError(f"Inspected {service} container identity changed during selection")
     return document
+
+
+def _select_backend_container(
+    control: BuildControl,
+    *,
+    capture_fn=None,
+    inspect_fn=None,
+) -> Mapping[str, object] | None:
+    return _select_service_container(
+        control,
+        "backend",
+        capture_fn=capture_fn,
+        inspect_fn=inspect_fn,
+    )
 
 
 def _probe_backend_quiescence(backend_id: str, *, capture_fn=None) -> dict:

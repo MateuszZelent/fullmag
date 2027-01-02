@@ -9,7 +9,9 @@ use crate::transport::{
     MCP_PROTOCOL_VERSION_2025_11_25,
 };
 use crate::wire::{encode_error, encode_result, RequestId};
-use fullmag_application::agent_control::{Observer, ObserverPermission, ReadContext, ReadError};
+use fullmag_application::agent_control::{
+    GrantId, Observer, ObserverPermission, ReadContext, ReadError,
+};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,18 +28,36 @@ pub struct ObserverToolService {
 
 impl ObserverToolService {
     pub fn new(observer: Arc<dyn Observer>) -> Self {
-        Self {
+        Self::with_cursor_store(
             observer,
-            cursors: Arc::new(ListCursorStore::new(
+            Arc::new(ListCursorStore::new(
                 Duration::from_secs(CURSOR_TTL_SECS),
                 MAX_CURSORS_PER_GRANT,
             )),
-        }
+        )
+    }
+
+    /// Construct an `ObserverToolService` backed by a caller-supplied shared
+    /// [`ListCursorStore`] (e.g. wired into `GrantStore` revocation callbacks).
+    pub fn with_cursor_store(observer: Arc<dyn Observer>, cursors: Arc<ListCursorStore>) -> Self {
+        Self { observer, cursors }
+    }
+
+    /// Return the shared [`ListCursorStore`] handle so grant-revocation hooks can
+    /// purge `tools/list` cursors immediately.
+    pub fn cursor_store(&self) -> Arc<ListCursorStore> {
+        Arc::clone(&self.cursors)
     }
 
     /// Immediately purge cached `tools/list` cursors belonging to a revoked grant.
     pub fn revoke_grant_cursors(&self, grant_id: &str) {
         self.cursors.revoke_grant(grant_id);
+    }
+
+    /// Immediately purge cached `tools/list` cursors belonging to a revoked grant
+    /// (typed hook matching `GrantStore::register_revocation_callback`).
+    pub fn purge_grant(&self, grant_id: &GrantId) {
+        self.cursors.purge_grant(grant_id);
     }
 }
 

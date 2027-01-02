@@ -26,3 +26,7 @@ pub const MAX_CONCURRENT_RPCS_PER_PROCESS: usize = 8;
 
 /// Maximum RPC calls per minute per grant (pilot default).
 pub const MAX_RPCS_PER_MINUTE_PER_GRANT: u32 = 60;
+
+/// Maximum wall-clock duration in seconds for a single observer RPC request
+/// including response serialization (`2 s`, spec §6.3).
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 2;

@@ -103,6 +103,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 fullmag-analytical-models = { path = "../fullmag-analytical-models", features = ["openapi"] }
 fullmag-authoring = { path = "../fullmag-authoring" }
 fullmag-application = { path = "../fullmag-application" }
+fullmag-mcp = { path = "../fullmag-mcp" }
 fullmag-antenna-artifacts = { path = "../fullmag-antenna-artifacts" }
 fullmag-ir = { path = "../fullmag-ir", features = ["openapi"] }
 fullmag-plan = { path = "../fullmag-plan" }

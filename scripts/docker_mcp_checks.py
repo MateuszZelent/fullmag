@@ -63,6 +63,7 @@ from docker_mcp_probe import (
     _probe_backend_quiescence as _probe_backend_quiescence_impl,
     _read_worktree_registry_record,
     _select_backend_container as _select_backend_container_impl,
+    _select_service_container as _select_service_container_impl,
     admit_backend_state as _admit_backend_state_impl,
     assert_quiescence_evidence,
     resolve_existing_group_control,
@@ -121,6 +122,15 @@ sys.exit(result)
 def _select_backend_container(control: BuildControl) -> Mapping[str, object] | None:
     return _select_backend_container_impl(
         control,
+        capture_fn=docker_capture,
+        inspect_fn=codegen._inspect,
+    )
+
+
+def _select_frontend_container(control: BuildControl) -> Mapping[str, object] | None:
+    return _select_service_container_impl(
+        control,
+        "frontend",
         capture_fn=docker_capture,
         inspect_fn=codegen._inspect,
     )
@@ -296,6 +306,45 @@ def _run_in_backend(
     return result.returncode, result.stdout, result.stderr
 
 
+_FRONTEND_CHECK_SCRIPT = r'''
+import os, subprocess, sys
+env = {
+    k: v for k, v in os.environ.items()
+    if not k.startswith('FULLMAG_MCP_GATEWAY_TOKEN') and not k.startswith('FULLMAG_API_AUTH_TOKEN')
+}
+env.setdefault('TMPDIR', '/tmp')
+raise SystemExit(subprocess.call(sys.argv[1:], cwd='/state/development/workspace/apps/control-room', env=env))
+'''
+
+
+def _run_in_frontend(
+    frontend_id: str,
+    cmd: McpCommandSpec,
+    operation: dict,
+    *,
+    timeout_seconds: int = 300,
+) -> tuple[int, bytes, bytes]:
+    nonce = uuid4().hex
+    exec_args: list[str] = [
+        "exec",
+        frontend_id,
+        "/bin/sh",
+        "-c",
+        EXIT_WITNESS,
+        "qa",
+        nonce,
+        "/usr/local/bin/python3",
+        "-B",
+        "-c",
+        _FRONTEND_CHECK_SCRIPT,
+        *cmd.argv,
+    ]
+    operation["daemon_pending"] = True
+    result = docker_capture(*exec_args, timeout=timeout_seconds, allow_failure=True)
+    _confirm_guest_exit(operation, nonce, result)
+    return result.returncode, result.stdout, result.stderr
+
+
 def build_report(
     *,
     case_spec: McpCaseSpec,
@@ -450,6 +499,30 @@ def run_mcp_check_unmanaged(args) -> int:
             if case_spec.execution_kind == "compiled":
                 cargo_home = admit_cargo_home(observed, layout)
 
+        needs_frontend = any(cmd.service == "frontend" for cmd in case_spec.commands)
+        observed_frontend: Mapping[str, object] | None = None
+        frontend_id: str | None = None
+        if needs_frontend:
+            observed_frontend = _select_frontend_container(control)
+            if observed_frontend is None:
+                raise BuildControlError(
+                    "Selected group has no running frontend service required for gateway contract checks "
+                    "(no autonomous start/restart)"
+                )
+            validate_group_ownership(
+                identity,
+                expected_project=getattr(args, "expected_project", None),
+                observed_container=observed_frontend,
+                registry_record=registry_record,
+                expected_service="frontend",
+            )
+            fstate = observed_frontend.get("State")
+            if not isinstance(fstate, Mapping) or fstate.get("Running") is not True:
+                raise BuildControlError(
+                    "Selected group frontend service is not running (no autonomous start/restart)"
+                )
+            frontend_id = str(observed_frontend["Id"])
+
         command_results: list[dict] = []
         all_stdout: list[bytes] = []
         all_stderr: list[bytes] = []
@@ -458,7 +531,12 @@ def run_mcp_check_unmanaged(args) -> int:
 
         for cmd in case_spec.commands:
             started = time.monotonic()
-            if resolved_mode == "offline-group-helper":
+            if cmd.service == "frontend":
+                assert frontend_id is not None
+                cmd_exit, raw_out, raw_err = _run_in_frontend(
+                    frontend_id, cmd, operation
+                )
+            elif resolved_mode == "offline-group-helper":
                 cmd_exit, raw_out, raw_err = _run_offline_interpreted(
                     control, selected, image_id, cmd, operation
                 )

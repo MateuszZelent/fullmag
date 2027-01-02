@@ -6,7 +6,7 @@ use crate::limits::{
     CURSOR_TTL_SECS, MAX_CURSORS_PER_GRANT, MAX_CURSOR_HANDLE_CHARS, OBSERVER_SCHEMA_VERSION,
 };
 use crate::transport::{ToolDescriptor, ToolServiceError};
-use fullmag_application::agent_control::{GrantView, ObserverPermission};
+use fullmag_application::agent_control::{GrantId, GrantView, ObserverPermission};
 use rmcp::model::{CacheScope, ListToolsResult, Tool};
 use serde::Serialize;
 use serde_json::Value;
@@ -184,6 +184,12 @@ impl ListCursorStore {
                 guard.entries.remove(&handle);
             }
         }
+    }
+
+    /// Immediately purge all active cursors owned by `grant_id` (typed hook for
+    /// `GrantStore::register_revocation_callback`).
+    pub fn purge_grant(&self, grant_id: &GrantId) {
+        self.revoke_grant(grant_id.as_str());
     }
 
     /// Number of currently stored cursors for `grant_id` (for deterministic testing).

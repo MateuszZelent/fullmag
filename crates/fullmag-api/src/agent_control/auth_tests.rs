@@ -569,6 +569,7 @@ async fn wrong_audience_has_no_access() {
             expected_token: Some(Arc::<str>::from(rest_api_token)),
             server_mode: ServerDeploymentMode::Local,
             static_ui_enabled: true,
+            mcp_auth: None,
         },
         bearer_auth_middleware,
     ));

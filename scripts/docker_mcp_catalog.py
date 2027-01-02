@@ -25,6 +25,7 @@ _CARGO_BASE = (
     "CARGO_INCREMENTAL=0",
     "CARGO_PROFILE_BACKEND_DEV_DEBUG=0",
     "CARGO_PROFILE_BACKEND_DEV_OPT_LEVEL=0",
+    "RUST_MIN_STACK=16777216",
     "/root/.cargo/bin/cargo",
     "test",
     "--locked",
@@ -42,6 +43,7 @@ class McpCommandSpec:
     required_tests: tuple[str, ...] = ()
     package: str | None = None
     cargo_target: str | None = None
+    service: str = "backend"  # "backend" | "frontend"
 
 
 @dataclass(frozen=True)
@@ -284,6 +286,13 @@ def _build_case_catalog() -> MappingProxyType[str, McpCaseSpec]:
                     "fullmag-mcp",
                     ("--test", "observer"),
                 ),
+                _cargo_cmd(
+                    "fullmag-api-openapi-route-inventory",
+                    "fullmag-api",
+                    ("--bin", "fullmag-api"),
+                    ("router_v2_mounts_every_openapi_endpoint",),
+                    required_tests=("router_v2_mounts_every_openapi_endpoint",),
+                ),
                 McpCommandSpec(
                     name="docker-dev-gateway-contract",
                     runner="node-test",
@@ -291,9 +300,10 @@ def _build_case_catalog() -> MappingProxyType[str, McpCaseSpec]:
                         "/usr/local/bin/node",
                         "--test",
                         "--test-reporter=tap",
-                        "/opt/fullmag/source/apps/control-room/scripts/docker-dev-gateway.contract.mjs",
+                        "/state/development/workspace/apps/control-room/scripts/docker-dev-gateway.contract.mjs",
                     ),
                     required_tests=("origin_checked_before_rewrite",),
+                    service="frontend",
                 ),
             ),
         ),
@@ -750,6 +760,9 @@ _COMPILED_INPUT_TREES: tuple[str, ...] = (
     "crates/fullmag-mcp",
     "crates/fullmag-application/src",
     "crates/fullmag-api/src",
+)
+
+_ACCEPTANCE_INPUT_TREES: tuple[str, ...] = (
     "scripts/mcp",
 )
 
@@ -767,7 +780,12 @@ def _source_input_hashes(selected: Path, case_spec: McpCaseSpec) -> dict[str, st
             candidate = selected / rel
             if candidate.is_file() and not candidate.is_symlink():
                 paths.append(candidate)
-        for directory in _COMPILED_INPUT_TREES:
+        trees = (
+            _COMPILED_INPUT_TREES + _ACCEPTANCE_INPUT_TREES
+            if case_spec.execution_kind == "acceptance"
+            else _COMPILED_INPUT_TREES
+        )
+        for directory in trees:
             root = selected / directory
             if root.is_dir() and not root.is_symlink():
                 paths.extend(

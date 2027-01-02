@@ -40,6 +40,7 @@ pub struct BearerAuthState {
     pub expected_token: Option<Arc<str>>,
     pub server_mode: ServerDeploymentMode,
     pub static_ui_enabled: bool,
+    pub mcp_auth: Option<crate::agent_control::ingress::McpAuthState>,
 }
 
 impl BearerAuthState {
@@ -48,6 +49,7 @@ impl BearerAuthState {
             expected_token,
             server_mode: ServerDeploymentMode::Local,
             static_ui_enabled: true,
+            mcp_auth: None,
         }
     }
 }
@@ -135,6 +137,17 @@ pub async fn bearer_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // Exact `/v2/mcp` uses its dedicated scoped observer grant policy and NEVER
+    // falls through to REST Bearer auth, OPTIONS bypass, or no-auth bypass.
+    if req.uri().path() == crate::agent_control::ingress::MCP_EXACT_PATH {
+        return crate::agent_control::ingress::authenticate_mcp_request(
+            auth.mcp_auth.as_ref(),
+            req,
+            next,
+        )
+        .await;
+    }
+
     let Some(expected) = auth.expected_token.as_deref() else {
         return next.run(req).await;
     };

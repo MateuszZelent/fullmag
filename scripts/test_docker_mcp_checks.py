@@ -233,7 +233,7 @@ class SelectionAndOwnershipTests(unittest.TestCase):
             mcp_checks.select_case("P08").commands[0].required_tests,
         )
         # P08 Node gateway contract MUST explicitly force TAP reporter for Node 24+.
-        p08_gateway = mcp_checks.select_case("P08").commands[2]
+        p08_gateway = mcp_checks.select_case("P08").commands[-1]
         self.assertEqual(p08_gateway.runner, "node-test")
         self.assertIn("--test-reporter=tap", p08_gateway.argv)
         self.assertIn("origin_checked_before_rewrite", p08_gateway.required_tests)
@@ -1146,6 +1146,52 @@ class AuditRemediationProbeAndManifestTests(unittest.TestCase):
         self.assertEqual(report["outcome"], "FAIL")
         self.assertEqual(report["reason"], "active_solve_detected_during_check")
         self.assertEqual(report["preflight"]["post_quiescence"]["active_queue_items"], 1)
+
+    def test_p08_gateway_contract_targets_verified_frontend_and_openapi_route_inventory(self):
+        p08 = mcp_checks.select_case("P08")
+        by_name = {cmd.name: cmd for cmd in p08.commands}
+        self.assertIn("fullmag-api-openapi-route-inventory", by_name)
+        self.assertIn("docker-dev-gateway-contract", by_name)
+        gw = by_name["docker-dev-gateway-contract"]
+        self.assertEqual(gw.service, "frontend")
+        self.assertIn(
+            "/state/development/workspace/apps/control-room/scripts/docker-dev-gateway.contract.mjs",
+            gw.argv,
+        )
+
+        # Verify frontend ownership requires matching readonly scripts bind mount.
+        identity = _sample_identity()
+        active_record = {
+            "worktree_id": identity["worktree_id"],
+            "repo_root": identity["source_root"],
+            "state": "active",
+            "owner": "antigravity",
+        }
+        fe_doc = _sample_backend_document(identity)
+        fe_doc["Config"]["Labels"]["com.docker.compose.service"] = "frontend"
+        fe_doc["Mounts"].append({
+            "Type": "bind",
+            "Source": str(Path(identity["source_root"]) / "apps" / "control-room" / "scripts"),
+            "Destination": "/state/development/workspace/apps/control-room/scripts",
+            "RW": False,
+        })
+        mcp_checks.validate_group_ownership(
+            identity,
+            expected_project=identity["project_name"],
+            observed_container=fe_doc,
+            registry_record=active_record,
+            expected_service="frontend",
+        )
+        # Writable or foreign scripts mount fails closed.
+        fe_doc["Mounts"][-1]["RW"] = True
+        with self.assertRaisesRegex(BuildControlError, "frontend scripts bind mount"):
+            mcp_checks.validate_group_ownership(
+                identity,
+                expected_project=identity["project_name"],
+                observed_container=fe_doc,
+                registry_record=active_record,
+                expected_service="frontend",
+            )
 
 
 class JustStorageShellMcpBoundaryTests(unittest.TestCase):

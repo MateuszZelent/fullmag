@@ -58915,6 +58915,7 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
         expected_token: token,
         server_mode: crate::server_mode::ServerDeploymentMode::Local,
         static_ui_enabled: true,
+        mcp_auth: None,
     };
     let app = crate::router_v2::build_v2_app(state)
         .route("/healthz", axum::routing::get(|| async { "ok" }))
@@ -59034,6 +59035,7 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
                 expected_token: Some(Arc::<str>::from("hpc-secret-token")),
                 server_mode: crate::server_mode::ServerDeploymentMode::Local,
                 static_ui_enabled: true,
+                mcp_auth: None,
             },
             crate::router_v2::middleware::auth::bearer_auth_middleware,
         ),

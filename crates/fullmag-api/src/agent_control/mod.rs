@@ -10,8 +10,10 @@ pub(crate) mod config;
 pub(crate) mod context;
 pub(crate) mod diagnostics;
 pub(crate) mod execution;
+pub(crate) mod ingress;
 pub(crate) mod issuer;
 pub(crate) mod model;
+pub(crate) mod observer;
 pub(crate) mod performance;
 pub(crate) mod results;
 pub(crate) mod script;
@@ -26,5 +28,7 @@ mod authoring_read_tests;
 mod context_tests;
 #[cfg(test)]
 mod execution_tests;
+#[cfg(test)]
+mod ingress_tests;
 #[cfg(test)]
 mod observation_tests;

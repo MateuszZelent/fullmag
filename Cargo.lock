@@ -1187,6 +1187,7 @@ dependencies = [
  "fullmag-authoring",
  "fullmag-build-info",
  "fullmag-ir",
+ "fullmag-mcp",
  "fullmag-plan",
  "fullmag-postprocess-sys",
  "fullmag-quantities",
