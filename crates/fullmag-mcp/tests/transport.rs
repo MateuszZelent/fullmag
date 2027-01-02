@@ -3,8 +3,8 @@ use fullmag_mcp::{
     build_transport, decode_percent_utf8, ToolCallContext, ToolCallReply, ToolDescriptor,
     ToolListPage, ToolService, ToolServiceError, ToolServiceFuture, WireProfile,
     JSONRPC_HEADER_MISMATCH_CODE, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2025_11_25,
-    MCP_PROTOCOL_VERSION_2026_07_28,
+    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2025_06_18,
+    MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
 };
 use http::{header, Method, Request, StatusCode};
 use http_body::{Body, Frame};
@@ -642,6 +642,37 @@ async fn legacy_handshake_is_explicit() {
         "Modern2026 must advertise only 2026-07-28"
     );
 
+    let legacy_init_0618 = post_json_request(
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18,
+                "capabilities": {},
+                "clientInfo": { "name": "codex-cli", "version": "0.180.0" }
+            }
+        }),
+    );
+    let (status_0618, _headers, body_0618) = read_json_body(
+        modern_svc
+            .clone()
+            .oneshot(legacy_init_0618)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status_0618, StatusCode::BAD_REQUEST, "body: {body_0618}");
+    assert_eq!(
+        body_0618["error"]["code"],
+        JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE
+    );
+    assert_eq!(
+        body_0618["error"]["data"]["supported"],
+        json!([MCP_PROTOCOL_VERSION_2026_07_28])
+    );
+
     let legacy_init = post_json_request(
         &[],
         &json!({
@@ -862,8 +893,125 @@ async fn legacy_handshake_is_explicit() {
     );
     assert_eq!(
         unsupported_body["error"]["data"]["supported"],
-        json!([MCP_PROTOCOL_VERSION_2026_07_28, MCP_PROTOCOL_VERSION_2025_11_25])
+        json!([
+            MCP_PROTOCOL_VERSION_2026_07_28,
+            MCP_PROTOCOL_VERSION_2025_11_25,
+            MCP_PROTOCOL_VERSION_2025_06_18
+        ])
     );
+
+    // 5. Dual2026AndLegacy2025 explicitly negotiates 2025-06-18 (codex-cli 0.180.0):
+    //    initialize -> notifications/initialized -> tools/list -> tools/call.
+    let dual_0618_fake = Arc::new(CountingFakeToolService::default());
+    let dual_0618_svc = build_transport(WireProfile::Dual2026AndLegacy2025, dual_0618_fake.clone());
+    let init_0618_req = post_json_request(
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18,
+                "capabilities": {},
+                "clientInfo": { "name": "codex-cli", "version": "0.180.0" }
+            }
+        }),
+    );
+    let (status, init_headers, init_body) = read_streamable_json_body(
+        dual_0618_svc
+            .clone()
+            .oneshot(init_0618_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 init: {init_body}");
+    assert_eq!(
+        init_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        init_body["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION_2025_06_18
+    );
+    let sid_0618 = init_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let mut hdrs_0618: Vec<(&str, &str)> =
+        vec![("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2025_06_18)];
+    if let Some(ref sid) = sid_0618 {
+        hdrs_0618.push(("Mcp-Session-Id", sid.as_str()));
+    }
+    let notif_0618 = post_json_request(
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+    let notif_0618_resp = dual_0618_svc
+        .clone()
+        .oneshot(notif_0618)
+        .await
+        .expect("infallible");
+    assert!(
+        notif_0618_resp.status() == StatusCode::ACCEPTED
+            || notif_0618_resp.status() == StatusCode::OK
+    );
+
+    let list_0618 = post_json_request(
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let (status, _h, list_0618_body) = read_streamable_json_body(
+        dual_0618_svc
+            .clone()
+            .oneshot(list_0618)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 tools/list: {list_0618_body}");
+    assert_eq!(
+        list_0618_body["result"]["tools"][0]["name"],
+        "fm_synthetic_ping"
+    );
+
+    let call_0618 = post_json_request(
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_synthetic_ping",
+                "arguments": {}
+            }
+        }),
+    );
+    let (status, _h, call_0618_body) = read_streamable_json_body(
+        dual_0618_svc
+            .oneshot(call_0618)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 tools/call: {call_0618_body}");
+    assert_eq!(
+        call_0618_body["result"]["structuredContent"],
+        json!({ "ok": true })
+    );
+    assert_eq!(dual_0618_fake.list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(dual_0618_fake.tool_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

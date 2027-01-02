@@ -6,7 +6,7 @@ use crate::limits::{CURSOR_TTL_SECS, MAX_CURSORS_PER_GRANT, MAX_RESPONSE_WIRE_BY
 use crate::pagination::ListCursorStore;
 use crate::transport::{
     ToolCallContext, ToolCallReply, ToolListPage, ToolService, ToolServiceError, ToolServiceFuture,
-    MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2025_06_18, MCP_PROTOCOL_VERSION_2025_11_25,
 };
 use crate::wire::{encode_error, encode_result, RequestId};
 use fullmag_application::agent_control::{
@@ -84,7 +84,9 @@ impl ToolService for ObserverToolService {
             }
 
             let grant = read_ctx.grant_view();
-            let effective_budget = if ctx.protocol_version == MCP_PROTOCOL_VERSION_2025_11_25 {
+            let effective_budget = if ctx.protocol_version == MCP_PROTOCOL_VERSION_2025_11_25
+                || ctx.protocol_version == MCP_PROTOCOL_VERSION_2025_06_18
+            {
                 MAX_RESPONSE_WIRE_BYTES.saturating_sub(LEGACY_SSE_FRAMING_RESERVE_BYTES)
             } else {
                 MAX_RESPONSE_WIRE_BYTES

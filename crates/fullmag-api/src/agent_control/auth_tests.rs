@@ -212,7 +212,7 @@ fn off_is_inert() {
         );
     }
 
-    // Valid Local + auth_required + 0600 hashes -> succeeds
+    // Valid Local + auth_required + 0600 hashes -> succeeds with default Modern2026 wire profile
     let mut local_auth = ServerRuntimeConfig::local_default();
     local_auth.auth_required = true;
     let ok_cfg = McpRuntimeConfig::from_inputs(
@@ -225,6 +225,64 @@ fn off_is_inert() {
     )
     .expect("valid local+auth observer.v1 config must succeed");
     assert!(ok_cfg.is_enabled());
+    match &ok_cfg {
+        McpRuntimeConfig::ObserverV1(settings) => {
+            assert_eq!(settings.wire_profile, fullmag_mcp::WireProfile::Modern2026);
+        }
+        McpRuntimeConfig::Off => panic!("expected ObserverV1"),
+    }
+
+    // Explicit opt-in dual-legacy-2025 wire profile resolves cleanly, unknown values fail closed,
+    // and wire profile is ignored/inert when FULLMAG_MCP_PROFILE=off.
+    let dual_cfg = McpRuntimeConfig::from_inputs_with_wire_profile(
+        McpProfile::ObserverV1,
+        &local_auth,
+        socket_path.clone(),
+        &control_hash_path,
+        &gateway_hash_path,
+        3271,
+        Some("dual-legacy-2025"),
+    )
+    .expect("explicit dual-legacy-2025 wire profile must succeed");
+    match &dual_cfg {
+        McpRuntimeConfig::ObserverV1(settings) => {
+            assert_eq!(
+                settings.wire_profile,
+                fullmag_mcp::WireProfile::Dual2026AndLegacy2025
+            );
+        }
+        McpRuntimeConfig::Off => panic!("expected ObserverV1"),
+    }
+
+    for invalid_wire in ["legacy", "2025-06-18", "dual", "modern"] {
+        assert!(
+            McpRuntimeConfig::from_inputs_with_wire_profile(
+                McpProfile::ObserverV1,
+                &local_auth,
+                socket_path.clone(),
+                &control_hash_path,
+                &gateway_hash_path,
+                3271,
+                Some(invalid_wire),
+            )
+            .is_err(),
+            "unknown wire profile '{invalid_wire}' must fail closed under observer.v1"
+        );
+    }
+
+    assert_eq!(
+        McpRuntimeConfig::from_inputs_with_wire_profile(
+            McpProfile::Off,
+            &local_no_auth,
+            socket_path.clone(),
+            &control_hash_path,
+            &gateway_hash_path,
+            DEFAULT_MCP_PUBLIC_PORT,
+            Some("unknown-ignored-when-off"),
+        )
+        .expect("wire profile must be ignored/inert when MCP profile is off"),
+        McpRuntimeConfig::Off
+    );
 
     // Wrong file mode (0644) -> rejected
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 //! Pure pre-dispatch Streamable HTTP / JSON-RPC 2.0 protocol profile validator
-//! for MCP `2026-07-28` (default stateless) and opt-in `2025-11-25` (legacy).
+//! for MCP `2026-07-28` (default stateless) and opt-in `2025-11-25` / `2025-06-18` (legacy).
 //!
 //! All header, version, batch, and request-ID checks run strictly BEFORE any
 //! `ToolService` or `Observer` method is dispatched.
@@ -7,7 +7,8 @@
 use crate::limits::MAX_RPC_ID_BYTES;
 use crate::transport::{
     WireProfile, JSONRPC_HEADER_MISMATCH_CODE, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE,
-    MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
+    MCP_PROTOCOL_VERSION_2025_06_18, MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2026_07_28,
 };
 use http::{HeaderMap, StatusCode};
 use serde_json::{json, Map, Value};
@@ -300,12 +301,17 @@ pub fn validate_request(
 
             let effective_version = header_version.or(meta_version);
             match effective_version {
-                Some(MCP_PROTOCOL_VERSION_2025_11_25) => Ok(ValidatedRequest {
-                    rpc_id,
-                    method: body_method.to_owned(),
-                    protocol_version: MCP_PROTOCOL_VERSION_2025_11_25.to_owned(),
-                    normalized_ascii_mcp_name: None,
-                }),
+                Some(v)
+                    if v == MCP_PROTOCOL_VERSION_2025_11_25
+                        || v == MCP_PROTOCOL_VERSION_2025_06_18 =>
+                {
+                    Ok(ValidatedRequest {
+                        rpc_id,
+                        method: body_method.to_owned(),
+                        protocol_version: v.to_owned(),
+                        normalized_ascii_mcp_name: None,
+                    })
+                }
                 Some(MCP_PROTOCOL_VERSION_2026_07_28) => validate_modern_2026_request(
                     profile,
                     rpc_id,
@@ -418,11 +424,11 @@ fn validate_dual_initialize(
         ));
     }
 
-    if requested == MCP_PROTOCOL_VERSION_2025_11_25 {
+    if requested == MCP_PROTOCOL_VERSION_2025_11_25 || requested == MCP_PROTOCOL_VERSION_2025_06_18 {
         Ok(ValidatedRequest {
             rpc_id,
             method: "initialize".to_owned(),
-            protocol_version: MCP_PROTOCOL_VERSION_2025_11_25.to_owned(),
+            protocol_version: requested.to_owned(),
             normalized_ascii_mcp_name: None,
         })
     } else {

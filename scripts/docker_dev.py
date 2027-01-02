@@ -3241,6 +3241,12 @@ def _parser() -> argparse.ArgumentParser:
             default="off",
             help="opt-in MCP observer profile for this DEV group (default: off)",
         )
+        command.add_argument(
+            "--mcp-wire-profile",
+            choices=("modern-2026", "dual-legacy-2025"),
+            default="modern-2026",
+            help="opt-in MCP wire protocol profile under observer.v1 (default: modern-2026; dual-legacy-2025 enables explicit 2025-11-25/2025-06-18 initialize)",
+        )
         command.add_argument("--script", "--startup-script", dest="script", type=Path,
                              help="optional simulation script, relative to the selected checkout or absolute inside it (up only)")
         if name == "up":

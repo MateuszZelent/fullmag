@@ -6711,12 +6711,13 @@ async fn serve_api() {
                 settings.gateway_token_sha256,
             ));
             let mcp_audit = Arc::new(agent_control::audit::AuditRing::new());
-            let runtime = agent_control::ingress::McpIngressRuntime::new(
+            let runtime = agent_control::ingress::McpIngressRuntime::new_with_wire_profile(
                 state.clone(),
                 mcp_grants.clone(),
                 mcp_audit.clone(),
                 settings.public_port,
                 runtime_diagnostic_only,
+                settings.wire_profile,
             );
             let handle = if runtime_diagnostic_only {
                 None

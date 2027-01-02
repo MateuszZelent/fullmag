@@ -15,6 +15,12 @@ import tempfile
 MCP_PROFILE_OFF = "off"
 MCP_PROFILE_OBSERVER_V1 = "observer.v1"
 ALLOWED_MCP_PROFILES = frozenset({MCP_PROFILE_OFF, MCP_PROFILE_OBSERVER_V1})
+MCP_WIRE_PROFILE_MODERN_2026 = "modern-2026"
+MCP_WIRE_PROFILE_DUAL_LEGACY_2025 = "dual-legacy-2025"
+ALLOWED_MCP_WIRE_PROFILES = frozenset({
+    MCP_WIRE_PROFILE_MODERN_2026,
+    MCP_WIRE_PROFILE_DUAL_LEGACY_2025,
+})
 DEFAULT_CONTROL_SOCKET = "/tmp/fullmag-mcp/ctl.sock"
 
 BACKEND_MCP_DIR_RELATIVE = "backend/mcp"
@@ -32,6 +38,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _EPHEMERAL_TMPFS_TYPES = frozenset({"tmpfs", "ramfs"})
 
 _BACKEND_MCP_ENV_KEYS = (
+    "FULLMAG_MCP_WIRE_PROFILE",
     "FULLMAG_MCP_PUBLIC_PORT",
     "FULLMAG_MCP_CONTROL_SOCKET",
     "FULLMAG_API_AUTH_TOKEN",
@@ -118,14 +125,40 @@ def retained_mcp_profile(document: Mapping[str, object]) -> str:
     return validate_mcp_profile(raw)
 
 
+def validate_mcp_wire_profile(raw: object) -> str:
+    """Validate optional MCP wire protocol profile; omitted/empty defaults to modern-2026."""
+    if raw is None or raw == "":
+        return MCP_WIRE_PROFILE_MODERN_2026
+    if not isinstance(raw, str) or raw not in ALLOWED_MCP_WIRE_PROFILES:
+        raise McpGrantError(
+            f"Unsupported MCP wire profile {raw!r}; expected one of: modern-2026, dual-legacy-2025"
+        )
+    return raw
+
+
+def retained_mcp_wire_profile(document: Mapping[str, object]) -> str:
+    """Read and validate the retained MCP wire profile from a Compose document."""
+    services = document.get("services") if isinstance(document, Mapping) else None
+    backend = services.get("backend") if isinstance(services, Mapping) else None
+    env = backend.get("environment") if isinstance(backend, Mapping) else None
+    if not isinstance(env, Mapping):
+        return MCP_WIRE_PROFILE_MODERN_2026
+    raw = env.get("FULLMAG_MCP_WIRE_PROFILE")
+    if raw is None or raw == "":
+        return MCP_WIRE_PROFILE_MODERN_2026
+    return validate_mcp_wire_profile(raw)
+
+
 def apply_mcp_compose_environment(
     document: dict,
     *,
     mcp_profile: str,
     port: int,
+    mcp_wire_profile: str | None = None,
 ) -> None:
     """Apply ONLY non-secret MCP config paths/flags to rendered Compose services."""
     profile = validate_mcp_profile(mcp_profile)
+    wire_profile = validate_mcp_wire_profile(mcp_wire_profile)
     if type(port) is not int or not (1 <= port <= 65535):
         raise McpGrantError(f"Invalid MCP public loopback port: {port!r}")
     services = document.get("services")
@@ -145,6 +178,7 @@ def apply_mcp_compose_environment(
     frontend_env["FULLMAG_MCP_PROFILE"] = profile
     if profile == MCP_PROFILE_OBSERVER_V1:
         backend_env.update({
+            "FULLMAG_MCP_WIRE_PROFILE": wire_profile,
             "FULLMAG_MCP_PUBLIC_PORT": str(port),
             "FULLMAG_MCP_CONTROL_SOCKET": DEFAULT_CONTROL_SOCKET,
             "FULLMAG_API_AUTH_TOKEN_FILE": BACKEND_API_AUTH_CONTAINER_PATH,

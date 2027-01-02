@@ -30,8 +30,8 @@ pub use transport::{
     build_transport, build_transport_with_config, GrantLivenessCheck, McpBody, McpService,
     McpTransportConfig, ToolCallContext, ToolCallReply, ToolDescriptor, ToolListPage, ToolService,
     ToolServiceError, ToolServiceFuture, WireProfile, JSONRPC_HEADER_MISMATCH_CODE,
-    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE, MCP_PROTOCOL_VERSION_2025_11_25,
-    MCP_PROTOCOL_VERSION_2026_07_28,
+    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE, MCP_PROTOCOL_VERSION_2025_06_18,
+    MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
 };
 pub use wire::{
     encode_error, encode_result, measure_call_tool_wire_bytes, validate_against_schema, RequestId,

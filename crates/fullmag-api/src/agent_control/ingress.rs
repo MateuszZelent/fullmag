@@ -84,12 +84,31 @@ pub(crate) struct McpIngressRuntime {
 }
 
 impl McpIngressRuntime {
+    #[allow(dead_code)]
     pub(crate) fn new(
         state: Arc<AppState>,
         grants: Arc<GrantStore>,
         audit: Arc<AuditRing>,
         public_port: u16,
         runtime_diagnostic_only: bool,
+    ) -> Arc<Self> {
+        Self::new_with_wire_profile(
+            state,
+            grants,
+            audit,
+            public_port,
+            runtime_diagnostic_only,
+            WireProfile::Modern2026,
+        )
+    }
+
+    pub(crate) fn new_with_wire_profile(
+        state: Arc<AppState>,
+        grants: Arc<GrantStore>,
+        audit: Arc<AuditRing>,
+        public_port: u16,
+        runtime_diagnostic_only: bool,
+        wire_profile: WireProfile,
     ) -> Arc<Self> {
         let model_cursors = Arc::new(ModelCursorStore::new());
         model_cursors.attach_to_grant_store(&grants);
@@ -124,8 +143,7 @@ impl McpIngressRuntime {
             grant_liveness: Some(liveness),
             ..McpTransportConfig::default()
         };
-        let mcp_service =
-            build_transport_with_config(WireProfile::Modern2026, tool_service, transport_config);
+        let mcp_service = build_transport_with_config(wire_profile, tool_service, transport_config);
 
         Arc::new(Self {
             state,

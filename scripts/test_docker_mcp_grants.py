@@ -180,17 +180,36 @@ class McpProfileAndComposeTests(unittest.TestCase):
             self.assertFalse(any(k.startswith("NEXT_PUBLIC_") for k in env))
 
         self.assertEqual(grants.retained_mcp_profile(doc), "observer.v1")
+        self.assertEqual(grants.retained_mcp_wire_profile(doc), "modern-2026")
+        self.assertEqual(backend_env["FULLMAG_MCP_WIRE_PROFILE"], "modern-2026")
+        self.assertNotIn("FULLMAG_MCP_WIRE_PROFILE", frontend_env)
 
-        # Rolling back to off strips all MCP paths and keeps off inert.
-        grants.apply_mcp_compose_environment(doc, mcp_profile="off", port=3271)
+        # Explicit dual-legacy-2025 opt-in sets backend env only; unknown wire profiles fail closed.
+        self.assertEqual(grants.validate_mcp_wire_profile(None), "modern-2026")
+        self.assertEqual(grants.validate_mcp_wire_profile("dual-legacy-2025"), "dual-legacy-2025")
+        with self.assertRaises(grants.McpGrantError):
+            grants.validate_mcp_wire_profile("legacy-2024")
+        grants.apply_mcp_compose_environment(
+            doc, mcp_profile="observer.v1", port=3271, mcp_wire_profile="dual-legacy-2025"
+        )
+        self.assertEqual(backend_env["FULLMAG_MCP_WIRE_PROFILE"], "dual-legacy-2025")
+        self.assertEqual(grants.retained_mcp_wire_profile(doc), "dual-legacy-2025")
+        self.assertNotIn("FULLMAG_MCP_WIRE_PROFILE", frontend_env)
+
+        # Rolling back to off strips all MCP paths and wire profile and keeps off inert.
+        grants.apply_mcp_compose_environment(
+            doc, mcp_profile="off", port=3271, mcp_wire_profile="dual-legacy-2025"
+        )
         self.assertEqual(backend_env["FULLMAG_MCP_PROFILE"], "off")
         self.assertEqual(frontend_env["FULLMAG_MCP_PROFILE"], "off")
+        self.assertNotIn("FULLMAG_MCP_WIRE_PROFILE", backend_env)
         self.assertNotIn("FULLMAG_API_AUTH_TOKEN_FILE", backend_env)
         self.assertNotIn("FULLMAG_MCP_CONTROL_SOCKET", backend_env)
         self.assertNotIn("FULLMAG_MCP_CONTROL_TOKEN_SHA256_FILE", backend_env)
         self.assertNotIn("FULLMAG_MCP_GATEWAY_TOKEN_SHA256_FILE", backend_env)
         self.assertNotIn("FULLMAG_MCP_GATEWAY_TOKEN_FILE", frontend_env)
         self.assertEqual(grants.retained_mcp_profile(doc), "off")
+        self.assertEqual(grants.retained_mcp_wire_profile(doc), "modern-2026")
 
 
 class SecretProvisioningTests(unittest.TestCase):
@@ -877,6 +896,25 @@ class JustShellBoundaryMcpTests(unittest.TestCase):
 
         res_bad = self._dispatch(bad_recipe)
         self.assertEqual(res_bad.returncode, 2)
+
+        # 2b. docker-dev up with explicit --mcp-wire-profile dual-legacy-2025 dispatches cleanly and rejects unknown values
+        recipe_wire = (
+            'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" up '
+            "--port '3271' --gpu-access 'auto' --source-root '/selected/wt' "
+            "--mcp-profile 'observer.v1' --mcp-wire-profile 'dual-legacy-2025'"
+        )
+        res_wire = self._dispatch(recipe_wire)
+        self.assertEqual(res_wire.returncode, 0, res_wire.stderr)
+        argv_wire = json.loads(res_wire.stdout)
+        self.assertEqual(argv_wire[argv_wire.index("--mcp-wire-profile") + 1], "dual-legacy-2025")
+
+        bad_wire = (
+            'python3 "/ignored/scripts/docker_dev.py" --repo-root "/ignored" up '
+            "--port '3271' --gpu-access 'auto' --source-root '/selected/wt' "
+            "--mcp-profile 'observer.v1' --mcp-wire-profile 'legacy-2024'"
+        )
+        res_bad_wire = self._dispatch(bad_wire)
+        self.assertEqual(res_bad_wire.returncode, 2, res_bad_wire.stderr)
 
         # 3. mcp-grant-preview / issue / list / revoke dispatch
         grant_cases = (

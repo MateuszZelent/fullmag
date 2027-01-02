@@ -1291,7 +1291,12 @@ def _reconcile_group(group: RetainedGroup, args: argparse.Namespace) -> None:
     import docker_mcp_grants as mcp_grants
     retained_mcp = mcp_grants.retained_mcp_profile(group.document)
     requested_mcp = mcp_grants.validate_mcp_profile(getattr(args, "mcp_profile", None))
-    if requested_mcp != retained_mcp:
+    retained_wire = mcp_grants.retained_mcp_wire_profile(group.document)
+    requested_wire = mcp_grants.validate_mcp_wire_profile(getattr(args, "mcp_wire_profile", None))
+    mcp_drift = requested_mcp != retained_mcp or (
+        requested_mcp == mcp_grants.MCP_PROFILE_OBSERVER_V1 and requested_wire != retained_wire
+    )
+    if mcp_drift:
         if mode == "busy-unhealthy-backend":
             raise DockerDevUpError("Cannot change MCP profile on an unhealthy backend")
         _recreate_after_drift(group, args, drain=group.backend_running)

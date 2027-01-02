@@ -19,7 +19,8 @@ use fullmag_application::agent_control::{
 use fullmag_mcp::{
     build_transport, build_transport_with_config, validate_against_schema, GrantLivenessCheck,
     ListCursorStore, McpBody, McpService, McpTransportConfig, ObserverToolService, WireProfile,
-    MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2025_11_25, MCP_PROTOCOL_VERSION_2026_07_28,
+    MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2025_06_18, MCP_PROTOCOL_VERSION_2025_11_25,
+    MCP_PROTOCOL_VERSION_2026_07_28,
 };
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -841,7 +842,7 @@ async fn all_eight_tools_roundtrip_and_match_live_schemas() {
     );
 
     let legacy_call = post_mcp_request(
-        Some(ctx),
+        Some(ctx.clone()),
         &legacy_headers,
         &json!({
             "jsonrpc": "2.0",
@@ -854,7 +855,7 @@ async fn all_eight_tools_roundtrip_and_match_live_schemas() {
         }),
     );
     let (status, _h, _raw, legacy_body) =
-        collect_wire_response(dual_svc.oneshot(legacy_call).await.unwrap()).await;
+        collect_wire_response(dual_svc.clone().oneshot(legacy_call).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK, "legacy fm_get_session: {legacy_body}");
     assert_eq!(legacy_body["result"]["isError"], json!(false));
     validate_against_schema(
@@ -862,6 +863,120 @@ async fn all_eight_tools_roundtrip_and_match_live_schemas() {
         &legacy_body["result"]["structuredContent"],
     )
     .expect("legacy fm_get_session matches outputSchema");
+
+    // 6. Explicit Dual2026AndLegacy2025 `2025-06-18` (codex-cli 0.180.0) roundtrip +
+    //    post-serialization GrantLivenessCheck enforcement even with active Mcp-Session-Id.
+    let init_0618_req = post_mcp_request(
+        Some(ctx.clone()),
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18,
+                "capabilities": {},
+                "clientInfo": { "name": "codex-cli", "version": "0.180.0" }
+            }
+        }),
+    );
+    let (status, init_0618_headers, _raw, init_0618_json) =
+        collect_wire_response(dual_svc.clone().oneshot(init_0618_req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 init: {init_0618_json}");
+    assert_eq!(
+        init_0618_json["result"]["protocolVersion"],
+        json!(MCP_PROTOCOL_VERSION_2025_06_18)
+    );
+    let sid_0618 = init_0618_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let mut hdrs_0618 = vec![("MCP-Protocol-Version", MCP_PROTOCOL_VERSION_2025_06_18)];
+    if let Some(ref s) = sid_0618 {
+        hdrs_0618.push(("Mcp-Session-Id", s.as_str()));
+    }
+    let notif_0618 = post_mcp_request(
+        Some(ctx.clone()),
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+    let notif_0618_resp = dual_svc.clone().oneshot(notif_0618).await.unwrap();
+    assert!(
+        notif_0618_resp.status() == StatusCode::ACCEPTED
+            || notif_0618_resp.status() == StatusCode::OK
+    );
+
+    let list_0618 = post_mcp_request(
+        Some(ctx.clone()),
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let (status, _h, _raw, list_0618_json) =
+        collect_wire_response(dual_svc.clone().oneshot(list_0618).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 tools/list: {list_0618_json}");
+    assert_eq!(
+        list_0618_json["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .len(),
+        8
+    );
+
+    let call_0618 = post_mcp_request(
+        Some(ctx.clone()),
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {}
+            }
+        }),
+    );
+    let (status, _h, _raw, call_0618_json) =
+        collect_wire_response(dual_svc.clone().oneshot(call_0618).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "2025-06-18 fm_get_session: {call_0618_json}");
+    assert_eq!(call_0618_json["result"]["isError"], json!(false));
+    validate_against_schema(
+        &schemas["fm_get_session"],
+        &call_0618_json["result"]["structuredContent"],
+    )
+    .expect("2025-06-18 fm_get_session matches outputSchema");
+
+    // Revoke grant while active 2025-06-18 Mcp-Session-Id exists -> immediate HTTP 401!
+    active_grants.lock().unwrap().clear();
+    let revoked_0618 = post_mcp_request(
+        Some(ctx),
+        &hdrs_0618,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {}
+            }
+        }),
+    );
+    let (status, _h, _raw, rev_body) =
+        collect_wire_response(dual_svc.oneshot(revoked_0618).await.unwrap()).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "revoked grant on active 2025-06-18 session must return 401: {rev_body}"
+    );
+    assert_eq!(rev_body, json!({ "error": "unauthorized" }));
 }
 
 /// Domain conflict errors (`attempt_changed`, `revision_conflict`, `stage_required`)

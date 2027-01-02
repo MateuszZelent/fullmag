@@ -3337,7 +3337,13 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         validate_prepared_render(document, prepared_constraints)
         import docker_mcp_grants as mcp_grants
         mcp_profile = mcp_grants.validate_mcp_profile(getattr(args, "mcp_profile", None))
-        mcp_grants.apply_mcp_compose_environment(document, mcp_profile=mcp_profile, port=args.port)
+        mcp_wire_profile = mcp_grants.validate_mcp_wire_profile(getattr(args, "mcp_wire_profile", None))
+        mcp_grants.apply_mcp_compose_environment(
+            document,
+            mcp_profile=mcp_profile,
+            port=args.port,
+            mcp_wire_profile=mcp_wire_profile,
+        )
         provisioned_mcp_secrets = False
         if mcp_profile == mcp_grants.MCP_PROFILE_OBSERVER_V1:
             forbidden = [selected, Path(str(layout["storage_root"]))]
@@ -3350,6 +3356,7 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
             )
             provisioned_mcp_secrets = True
             operation["receipt"]["mcp_profile"] = mcp_profile
+            operation["receipt"]["mcp_wire_profile"] = mcp_wire_profile
             operation["receipt"]["mcp_secret_delivery"] = mcp_secret_meta
         else:
             prior_mcp = (

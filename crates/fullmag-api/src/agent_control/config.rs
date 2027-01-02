@@ -6,6 +6,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use fullmag_mcp::WireProfile;
+
 use crate::agent_control::issuer::validate_socket_path;
 use crate::server_mode::{McpProfile, ServerDeploymentMode, ServerRuntimeConfig};
 
@@ -23,7 +25,21 @@ pub const DEFAULT_MCP_GATEWAY_TOKEN_SHA256_FILE: &str =
 pub const MCP_PUBLIC_PORT_ENV: &str = "FULLMAG_MCP_PUBLIC_PORT";
 pub const DEFAULT_MCP_PUBLIC_PORT: u16 = 3197;
 
+pub const MCP_WIRE_PROFILE_ENV: &str = "FULLMAG_MCP_WIRE_PROFILE";
+pub const MCP_WIRE_PROFILE_MODERN_2026: &str = "modern-2026";
+pub const MCP_WIRE_PROFILE_DUAL_LEGACY_2025: &str = "dual-legacy-2025";
+
 const MAX_SHA256_FILE_BYTES: usize = 128;
+
+pub(crate) fn parse_wire_profile_strict(raw: Option<&str>) -> Result<WireProfile, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some(MCP_WIRE_PROFILE_MODERN_2026) => Ok(WireProfile::Modern2026),
+        Some(MCP_WIRE_PROFILE_DUAL_LEGACY_2025) => Ok(WireProfile::Dual2026AndLegacy2025),
+        Some(other) => Err(format!(
+            "unsupported {MCP_WIRE_PROFILE_ENV}='{other}'; expected '{MCP_WIRE_PROFILE_MODERN_2026}' or '{MCP_WIRE_PROFILE_DUAL_LEGACY_2025}'"
+        )),
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ObserverRuntimeSettings {
@@ -31,6 +47,7 @@ pub(crate) struct ObserverRuntimeSettings {
     pub control_token_sha256: [u8; 32],
     pub gateway_token_sha256: [u8; 32],
     pub public_port: u16,
+    pub wire_profile: WireProfile,
 }
 
 impl fmt::Debug for ObserverRuntimeSettings {
@@ -40,6 +57,7 @@ impl fmt::Debug for ObserverRuntimeSettings {
             .field("control_token_sha256", &"[REDACTED_SHA256]")
             .field("gateway_token_sha256", &"[REDACTED_SHA256]")
             .field("public_port", &self.public_port)
+            .field("wire_profile", &self.wire_profile)
             .finish()
     }
 }
@@ -56,6 +74,7 @@ impl McpRuntimeConfig {
         matches!(self, Self::ObserverV1(_))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_inputs(
         profile: McpProfile,
         server_config: &ServerRuntimeConfig,
@@ -63,6 +82,26 @@ impl McpRuntimeConfig {
         control_token_sha256_file: &Path,
         gateway_token_sha256_file: &Path,
         public_port: u16,
+    ) -> Result<Self, String> {
+        Self::from_inputs_with_wire_profile(
+            profile,
+            server_config,
+            control_socket_path,
+            control_token_sha256_file,
+            gateway_token_sha256_file,
+            public_port,
+            None,
+        )
+    }
+
+    pub(crate) fn from_inputs_with_wire_profile(
+        profile: McpProfile,
+        server_config: &ServerRuntimeConfig,
+        control_socket_path: PathBuf,
+        control_token_sha256_file: &Path,
+        gateway_token_sha256_file: &Path,
+        public_port: u16,
+        raw_wire_profile: Option<&str>,
     ) -> Result<Self, String> {
         match profile {
             McpProfile::Off => Ok(Self::Off),
@@ -90,6 +129,7 @@ impl McpRuntimeConfig {
                         "FULLMAG_MCP_PUBLIC_PORT must be a non-zero TCP port".to_string(),
                     );
                 }
+                let wire_profile = parse_wire_profile_strict(raw_wire_profile)?;
                 validate_socket_path(&control_socket_path)?;
 
                 let control_hex =
@@ -109,6 +149,7 @@ impl McpRuntimeConfig {
                     control_token_sha256,
                     gateway_token_sha256,
                     public_port,
+                    wire_profile,
                 }))
             }
         }
@@ -147,13 +188,15 @@ impl McpRuntimeConfig {
                 _ => DEFAULT_MCP_PUBLIC_PORT,
             },
         };
-        Self::from_inputs(
+        let raw_wire_profile = std::env::var(MCP_WIRE_PROFILE_ENV).ok();
+        Self::from_inputs_with_wire_profile(
             profile,
             server_config,
             socket,
             &control_hash,
             &gateway_hash,
             port,
+            raw_wire_profile.as_deref(),
         )
     }
 }

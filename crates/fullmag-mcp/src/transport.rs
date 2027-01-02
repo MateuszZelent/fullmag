@@ -65,8 +65,11 @@ pub const MAX_RPC_ID_BYTES: usize = 128;
 /// Primary stateless MCP specification revision.
 pub const MCP_PROTOCOL_VERSION_2026_07_28: &str = "2026-07-28";
 
-/// Opt-in compatibility MCP specification revision.
+/// Opt-in compatibility MCP specification revision (`2025-11-25`).
 pub const MCP_PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
+
+/// Opt-in compatibility MCP specification revision (`2025-06-18`, used by `codex-cli 0.180.0`).
+pub const MCP_PROTOCOL_VERSION_2025_06_18: &str = "2025-06-18";
 
 /// JSON-RPC protocol error code for HTTP header vs JSON-RPC body mismatch.
 pub const JSONRPC_HEADER_MISMATCH_CODE: i32 = -32020;
@@ -121,10 +124,10 @@ impl Default for McpTransportConfig {
 /// Wire compatibility profile exposed by `McpService`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireProfile {
-    /// Stateless MCP `2026-07-28` only. Rejects `2025-11-25` and `initialize`.
+    /// Stateless MCP `2026-07-28` only. Rejects `2025-11-25`, `2025-06-18`, and `initialize`.
     Modern2026,
-    /// Explicit dual-era compatibility: `2026-07-28` plus opt-in `2025-11-25`
-    /// `initialize` / `notifications/initialized` support.
+    /// Explicit dual-era compatibility: `2026-07-28` plus opt-in `2025-11-25` and
+    /// `2025-06-18` `initialize` / `notifications/initialized` support.
     Dual2026AndLegacy2025,
 }
 
@@ -136,6 +139,7 @@ impl WireProfile {
             Self::Dual2026AndLegacy2025 => &[
                 ProtocolVersion::V_2026_07_28,
                 ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2025_06_18,
             ],
         }
     }
@@ -146,6 +150,7 @@ impl WireProfile {
             Self::Dual2026AndLegacy2025 => vec![
                 MCP_PROTOCOL_VERSION_2026_07_28,
                 MCP_PROTOCOL_VERSION_2025_11_25,
+                MCP_PROTOCOL_VERSION_2025_06_18,
             ],
         }
     }
@@ -351,6 +356,10 @@ impl ServerHandler for RmcpToolAdapter {
                     if requested == MCP_PROTOCOL_VERSION_2025_11_25 {
                         let mut negotiated = info;
                         negotiated.protocol_version = ProtocolVersion::V_2025_11_25;
+                        Ok(negotiated)
+                    } else if requested == MCP_PROTOCOL_VERSION_2025_06_18 {
+                        let mut negotiated = info;
+                        negotiated.protocol_version = ProtocolVersion::V_2025_06_18;
                         Ok(negotiated)
                     } else if requested == MCP_PROTOCOL_VERSION_2026_07_28 {
                         let mut negotiated = info;

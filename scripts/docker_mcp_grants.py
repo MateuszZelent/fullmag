@@ -22,6 +22,7 @@ import sys
 # Re-exported cohesive helpers (S01 decomposition) for caller/test compatibility.
 from docker_mcp_secrets import (
     ALLOWED_MCP_PROFILES,
+    ALLOWED_MCP_WIRE_PROFILES,
     BACKEND_API_AUTH_CONTAINER_PATH,
     BACKEND_API_AUTH_HELPER_SNIPPET,
     BACKEND_API_AUTH_RELATIVE,
@@ -35,6 +36,8 @@ from docker_mcp_secrets import (
     FRONTEND_GATEWAY_RELATIVE,
     MCP_PROFILE_OBSERVER_V1,
     MCP_PROFILE_OFF,
+    MCP_WIRE_PROFILE_DUAL_LEGACY_2025,
+    MCP_WIRE_PROFILE_MODERN_2026,
     McpGrantError,
     _assert_no_symlinks,
     _assert_outside_roots,
@@ -47,7 +50,9 @@ from docker_mcp_secrets import (
     provision_group_secrets as _provision_group_secrets_impl,
     reconcile_off_secrets as _reconcile_off_secrets_impl,
     retained_mcp_profile,
+    retained_mcp_wire_profile,
     validate_mcp_profile,
+    validate_mcp_wire_profile,
     wipe_host_secrets as _wipe_host_secrets_impl,
 )
 from docker_mcp_socket_client import (

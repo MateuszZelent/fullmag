@@ -17,7 +17,8 @@ use fullmag_application::agent_control::{
     DecimalU64, GrantId, ObserverPermission, PrincipalId, SessionPin, OBSERVER_AUDIENCE,
 };
 use fullmag_mcp::{
-    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2026_07_28,
+    WireProfile, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE, MAX_REQUEST_BODY_BYTES,
+    MAX_RESPONSE_WIRE_BYTES, MCP_PROTOCOL_VERSION_2026_07_28,
 };
 use fullmag_quantities::StepDataKind;
 use serde_json::{json, Value};
@@ -1583,4 +1584,338 @@ async fn handoff_fails_closed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+fn legacy_post_request(
+    bearer_token: Option<&str>,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    body: &Value,
+) -> Request<Body> {
+    let raw = serde_json::to_vec(body).expect("serialize legacy jsonrpc");
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/v2/mcp")
+        .header(header::HOST, "backend:8081")
+        .header("x-forwarded-host", format!("127.0.0.1:{TEST_PUBLIC_PORT}"))
+        .header(GATEWAY_ATTESTATION_HEADER, TEST_GATEWAY_TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(tok) = bearer_token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(sid) = session_id {
+        builder = builder.header("Mcp-Session-Id", sid);
+    }
+    if let Some(ver) = protocol_version {
+        builder = builder.header("MCP-Protocol-Version", ver);
+    }
+    builder.body(Body::from(raw)).expect("build legacy request")
+}
+
+fn parse_streamable_json_body(headers: &axum::http::HeaderMap, bytes: &[u8]) -> Value {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if content_type.starts_with("text/event-stream") {
+        let text = String::from_utf8_lossy(bytes);
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_else(|| panic!("expected SSE data event, raw={text}"));
+        return serde_json::from_str(data)
+            .unwrap_or_else(|e| panic!("invalid SSE JSON: {e}, raw={data}"));
+    }
+    serde_json::from_slice(bytes).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON body: {e}, raw={}",
+            String::from_utf8_lossy(bytes)
+        )
+    })
+}
+
+#[tokio::test]
+async fn wire_profile_opt_in_enforces_explicit_legacy_handshake() {
+    let init_2025_06_18 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "codex-cli-compat-test", "version": "0.180.0" }
+        }
+    });
+
+    // 1. Default Modern2026 profile strictly rejects legacy 2025-06-18 initialize with -32022.
+    let modern_rig =
+        setup_rig_with_permissions("sess-wire-modern", all_observer_permissions(), false).await;
+    let modern_router = build_full_api_router_with_mcp(
+        modern_rig.state.clone(),
+        Some(Arc::<str>::from(TEST_REST_TOKEN)),
+        None,
+        false,
+        McpIngress::ObserverV1(modern_rig.runtime.clone()),
+    );
+    let reject_req = legacy_post_request(Some(&modern_rig.bearer_token), None, None, &init_2025_06_18);
+    let (_status, headers, bytes) = collect_response(
+        modern_router
+            .oneshot(reject_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    let reject_rpc = parse_streamable_json_body(&headers, &bytes);
+    assert_eq!(
+        reject_rpc["error"]["code"],
+        json!(JSONRPC_UNSUPPORTED_PROTOCOL_VERSION_CODE),
+        "Modern2026 must reject 2025-06-18 initialize with -32022: {reject_rpc}"
+    );
+    assert_eq!(
+        reject_rpc["error"]["data"]["supported"],
+        json!([MCP_PROTOCOL_VERSION_2026_07_28])
+    );
+
+    // 2. Explicit opt-in Dual2026AndLegacy2025 enforces full Bearer/Host/Origin/attestation
+    //    and serves 2025-06-18 initialize -> notifications/initialized -> tools/list -> tools/call
+    //    with immediate HTTP 401 fail-closed revocation even with an existing Mcp-Session-Id.
+    let dual_rig =
+        setup_rig_with_permissions("sess-wire-dual", all_observer_permissions(), false).await;
+    let dual_runtime = McpIngressRuntime::new_with_wire_profile(
+        dual_rig.state.clone(),
+        dual_rig.runtime.grants.clone(),
+        dual_rig.runtime.audit.clone(),
+        TEST_PUBLIC_PORT,
+        false,
+        WireProfile::Dual2026AndLegacy2025,
+    );
+    let dual_router = build_full_api_router_with_mcp(
+        dual_rig.state.clone(),
+        Some(Arc::<str>::from(TEST_REST_TOKEN)),
+        None,
+        false,
+        McpIngress::ObserverV1(dual_runtime.clone()),
+    );
+
+    // Missing Bearer token -> 401; swapped REST token -> 401; foreign Origin -> 403.
+    let (status, _, _) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(legacy_post_request(None, None, None, &init_2025_06_18))
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(legacy_post_request(
+                Some(TEST_REST_TOKEN),
+                None,
+                None,
+                &init_2025_06_18,
+            ))
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let foreign_origin_init = {
+        let mut req = legacy_post_request(
+            Some(&dual_rig.bearer_token),
+            None,
+            None,
+            &init_2025_06_18,
+        );
+        req.headers_mut()
+            .insert(header::ORIGIN, "http://evil.example:3271".parse().unwrap());
+        req
+    };
+    let (status, headers, _) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(foreign_origin_init)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    // Step 2a: initialize (2025-06-18).
+    let (status, init_headers, init_bytes) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(legacy_post_request(
+                Some(&dual_rig.bearer_token),
+                None,
+                None,
+                &init_2025_06_18,
+            ))
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "2025-06-18 initialize failed: {}",
+        String::from_utf8_lossy(&init_bytes)
+    );
+    assert!(init_bytes.len() <= MAX_RESPONSE_WIRE_BYTES);
+    assert_eq!(
+        init_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let session_id = init_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("dual legacy initialize must return Mcp-Session-Id")
+        .to_string();
+    let init_rpc = parse_streamable_json_body(&init_headers, &init_bytes);
+    assert_eq!(init_rpc["result"]["protocolVersion"], json!("2025-06-18"));
+
+    // Step 2b: notifications/initialized.
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let (status, notif_headers, _) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(legacy_post_request(
+                Some(&dual_rig.bearer_token),
+                Some(&session_id),
+                Some("2025-06-18"),
+                &initialized_notif,
+            ))
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert!(
+        status == StatusCode::ACCEPTED || status == StatusCode::OK,
+        "notifications/initialized expected 202/200, got {status}"
+    );
+    assert_eq!(
+        notif_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Step 2c: tools/list.
+    let list_req = legacy_post_request(
+        Some(&dual_rig.bearer_token),
+        Some(&session_id),
+        Some("2025-06-18"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let (status, list_headers, list_bytes) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(list_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list_bytes.len() <= MAX_RESPONSE_WIRE_BYTES);
+    assert_eq!(
+        list_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let list_rpc = parse_streamable_json_body(&list_headers, &list_bytes);
+    assert_eq!(
+        list_rpc["result"]["tools"]
+            .as_array()
+            .map(Vec::len),
+        Some(8)
+    );
+
+    // Step 2d: tools/call (fm_get_session).
+    let call_req = legacy_post_request(
+        Some(&dual_rig.bearer_token),
+        Some(&session_id),
+        Some("2025-06-18"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {}
+            }
+        }),
+    );
+    let (status, call_headers, call_bytes) = collect_response(
+        dual_router
+            .clone()
+            .oneshot(call_req)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(call_bytes.len() <= MAX_RESPONSE_WIRE_BYTES);
+    assert_eq!(
+        call_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let call_rpc = parse_streamable_json_body(&call_headers, &call_bytes);
+    assert_eq!(call_rpc["result"]["isError"], json!(false));
+    assert_eq!(
+        call_rpc["result"]["structuredContent"]["ref"]["session_id"],
+        json!("sess-wire-dual")
+    );
+
+    // Step 2e: live grant revocation MUST immediately reject the active legacy Mcp-Session-Id with HTTP 401.
+    assert_eq!(dual_runtime.grants.revoke(&dual_rig.grant_id), Ok(true));
+    let revoked_call = legacy_post_request(
+        Some(&dual_rig.bearer_token),
+        Some(&session_id),
+        Some("2025-06-18"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "fm_get_session",
+                "arguments": {}
+            }
+        }),
+    );
+    let (status, rev_headers, rev_bytes) = collect_response(
+        dual_router
+            .oneshot(revoked_call)
+            .await
+            .expect("infallible"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(rev_headers.get(header::WWW_AUTHENTICATE).is_some());
+    assert_eq!(
+        rev_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(!String::from_utf8_lossy(&rev_bytes).contains("sess-wire-dual"));
 }
