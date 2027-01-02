@@ -98,6 +98,7 @@ if mode == "cli-timeout":
     sys.exit(1)
 if mode == "noisy-timeout":
     print("Print mode: print timeout after 5m0s." + "x" * 100000, file=sys.stderr)
+receipts = []
 for step in ("user_input", "system_message", "agent_response"):
     print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"state":"DONE","step_type":step}}))
 if approved and mode != "unread":
@@ -109,17 +110,18 @@ if approved and mode != "unread":
     roots = [Path(rule.removeprefix("read_file(").removesuffix(")")) for rule in approved]
     assert roots[0] == Path.cwd() and "--read" not in args
     assert [str(p) for p in roots[1:]] == [a for i,a in enumerate(args) if args[i-1]=="--add-dir"]
-    def emit(target, start=None, end=None, output=None):
+    def emit(target, start=None, end=None, output=None, extra=None, state="DONE"):
         path=str(target) if mode != "outside" else str(home / "mode")
         name="read_file" if mode!="edit" else "edit_file"
         detail={"name":name,"parameters":{"Path":path}}
         if start is not None:
             detail["parameters"].update(StartLine=start, EndLine=end)
-        if mode != "missing-output":
+        if extra: detail["parameters"].update(extra)
+        if mode not in ("missing-output", "marked-absent"):
             detail["output"] = target.read_text() if output is None else output
         if mode=="read-error": detail["error"]={"type":"failed"}
         print(json.dumps({"event":"step_update","step_update":{
-            "conversation_id":cid,"step_type":"tool","state":"DONE","tool_name":name,"tool_info":detail}}))
+            "conversation_id":cid,"step_type":"tool","state":state,"tool_name":name,"tool_info":detail}}))
     for root in roots:
         assert root.is_absolute() and not os.access(root,os.W_OK)
         for hidden in (".env",".git/config","secret.py","src/hidden.py","src/secret.py",
@@ -163,6 +165,31 @@ if approved and mode != "unread":
         target=root/next(x for x in choices if x.endswith("main.py"))
         assert (str(target) in body) == ("Required project files:" in body)
         assert "987654" not in body
+        if mode.startswith("marked-"):
+            import re
+            lines = target.read_text().splitlines()
+            spans = re.findall(r"^" + re.escape(str(target)) + r" (\d+)-(\d+)$", body, re.M)
+            assert spans and not os.access(target,os.W_OK)
+            for i, (first, last) in enumerate(spans):
+                a, b = int(first), int(last)
+                opening = re.search(r"\[\[AGY_OPEN_([0-9a-f]{8})\]\]", lines[a-1])[1]
+                closing = re.search(r"\[\[AGY_CLOSE_([0-9a-f]{8})\]\]", lines[b-1])[1]
+                assert opening not in body and closing not in body
+                if mode=="marked-skip" and i==1: continue
+                if mode=="marked-tail": emit(target,b,b,"unrecognized")
+                if mode=="marked-active-tail": emit(target,b,b,lines[b-1],state="ACTIVE")
+                if mode!="marked-no-event":
+                    output = {"marked-short":"1 line, 9 bytes", "marked-size":f"{b-a+1} lines, 2 bytes",
+                              "marked-prefix":lines[a-1]}.get(mode, "unrecognized")
+                    extras = {"marked-offset":{"ContentOffset":2},
+                              "marked-numeric":{"ContentOffset":0,"StartLine":str(a),"EndLine":str(b)}}
+                    emit(target,a,b,output,extras.get(mode),
+                         "ACTIVE" if mode=="marked-active" else "DONE")
+                if mode=="marked-tail-after": emit(target,b,b,"unrecognized")
+                if mode=="marked-no-receipt": continue
+                if mode=="marked-wrong": closing = "xxxxxxxx"
+                receipts.append(f"AGY_READ {opening} {closing}")
+            continue
         if mode.startswith("summary-"):
             assert target.read_text()=="żółty\nbeta\ngamma\n"
             if mode=="summary-full": emit(target,output="3 lines, 20 bytes")
@@ -188,6 +215,12 @@ if mode == "tool":
 if mode == "malformed": print("corrupt")
 if mode == "new-id": cid = str(uuid.UUID(int=2))
 res = {"conversation_id":cid, "status":"ERROR" if mode == "error" else "SUCCESS", "response":"fake advice"}
+if mode.startswith("marked-"):
+    saved = home / "prior"
+    if mode=="marked-replay": receipts = saved.read_text().splitlines()
+    if mode=="marked-duplicate": receipts = receipts[:1] * len(receipts)
+    if mode=="marked-ok": saved.write_text("\n".join(receipts))
+    res["response"] = "\n".join(receipts + ([] if mode=="marked-empty" else ["fake advice"]))
 if mode == "denied": res["denied_actions"] = ["read_file"]
 if mode == "patch":
     res["response"] = "--- a/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-value = 987654\n+value = 1\n" \
@@ -869,6 +902,73 @@ class Consult(unittest.TestCase):
                     self.assertEqual(self.invoke(*strict)['read_coverage'], {'src/main.py':expected})
                 else:
                     self.assertEqual(self.invoke(*strict,ok=False)['code'], 'incomplete_reads')
+
+    def test_verified_chunks_bind_preview_and_require_fresh_receipts(self):
+        self.project()
+        f = self.cwd / "src/main.py"
+        original = ("żółć 987654\r\n" * 250 + "koniec").encode()
+        f.write_bytes(original)
+        opts = ("start", "chunks", "--project", "src", "--read", "src/main.py")
+        self.invoke("start", "bare", "--verify-chunks", ok=False)
+        self.invoke("start", "area", "--project", "src", "--verify-chunks", ok=False)
+        plain = self.invoke(*opts)
+        marked = (*opts, "--verify-chunks")
+        self.mode("marked-ok")
+        self.assertEqual(self.invoke(*marked, "--send", "--preview-id", plain["preview_id"],
+                                     ok=False)["code"], "preview_mismatch")
+        self.assertFalse(self.calls())
+        draft = self.invoke(*marked)
+        self.assertEqual(draft["read_chunks"], {"src/main.py": [[1,100],[101,200],[201,251]]})
+        first = self.invoke(*marked, "--send")
+        self.assertEqual(first["read_coverage"], {"src/main.py": "complete"})
+        self.assertEqual(first["read_evidence"], {"src/main.py": ["markers"]})
+        self.assertEqual(first["advice"], "fake advice")
+        self.assertEqual(f.read_bytes(), original)
+        state = next(self.state.glob("*/chunks/state.json")).read_text()
+        for line in (self.profile / "prior").read_text().splitlines():
+            for code in line.split()[1:]:
+                self.assertNotIn(code, state + str(draft) + str(first))
+        self.mode("marked-replay")
+        self.assertEqual(self.invoke("ask", "chunks", "--send", ok=False)["code"], "incomplete_reads")
+        self.assertEqual(self.invoke("status", "chunks")["status"], "unconfirmed")
+
+    def test_markers_cannot_confirm_missing_ambiguous_or_short_reads(self):
+        self.project()
+        (self.cwd / "src/main.py").write_text("żółty\n" * 250)
+        for suffix in ("skip", "tail", "tail-after", "active-tail", "no-event", "active", "offset",
+                       "short", "size", "prefix",
+                       "no-receipt", "wrong", "duplicate", "empty"):
+            with self.subTest(suffix=suffix):
+                self.mode("marked-" + suffix)
+                err = self.invoke("start", suffix, "--project", "src", "--read", "src/main.py",
+                                  "--verify-chunks", "--send", ok=False)
+                self.assertEqual(err["code"], "empty_response" if suffix=="empty" else "incomplete_reads")
+                if suffix=="skip":
+                    self.assertEqual(err["read_coverage"]["src/main.py"], "partial")
+                    self.assertIn("2/3", err["reason"])
+                self.assertEqual(self.invoke("status", suffix)["status"], "unconfirmed")
+
+    def test_marker_verification_works_with_missing_output_and_same_basename(self):
+        self.project()
+        (self.cwd/"second").mkdir()
+        (self.cwd/"second/main.py").write_bytes(b"last line\n\n")
+        self.mode("marked-absent")
+        result = self.invoke("start", "many", "--project", "src", "--project", "second",
+                             "--read", "src/main.py", "--read", "second/main.py", "--verify-chunks", "--send")
+        self.assertEqual(result["read_coverage"], {"src/main.py":"complete","second/main.py":"complete"})
+        self.assertEqual(result["advice"], "fake advice")
+
+    def test_chunk_byte_bound_and_explicit_numeric_parameters(self):
+        self.project()
+        f = self.cwd / "src/main.py"
+        opts = ("start", "numeric", "--project", "src", "--read", "src/main.py", "--verify-chunks")
+        for invalid in ("x" * 8193, "[[AGY_OPEN_12345678]]", "x\u2028y"):
+            f.write_text(invalid)
+            self.invoke(*opts, ok=False)
+        f.write_text("ą" * 4095 + "\r\nend")
+        self.mode("marked-numeric")
+        self.assertEqual(self.invoke(*opts)["read_chunks"], {"src/main.py":[[1,1],[2,2]]})
+        self.assertEqual(self.invoke(*opts, "--send")["advice"], "fake advice")
 
     def test_summary_only_cli_verifies_counts_against_the_approved_bytes(self):
         self.project()
